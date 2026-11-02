@@ -1031,24 +1031,22 @@ def cmd_on(args):
         return fail(args, f"no running session for uid {uid}")
 
     boost = getattr(args, "gpu_boost", False)
-    # The dGPU's LACT profile is independent of the keeper: taken or given
-    # back here, whether or not the unit restarts below. A name LACT does
-    # not know refuses Max rather than silently running without it.
+    # A LACT profile LACT does not know refuses Max rather than silently
+    # running without it. The profile itself is taken only once the keeper
+    # runs (below): a unit stopped for a restart gives back, through its
+    # cleanup, whatever profile that session took.
     gpu_profile = getattr(args, "gpu_profile", None) or ""
-    gpu_report = {"want": gpu_profile or None, "ok": True, "error": None}
     if gpu_profile:
-        ok, err = eco.gpu_profile_take(gpu_profile)
+        ok, err = eco.lact_profile_known(gpu_profile)
         if not ok:
             return fail(args, f"LACT profile {gpu_profile!r}: {err}")
-    else:
-        ok, err, _ = eco.gpu_profile_give_back()
-        gpu_report.update(ok=ok, error=err)
     running = eco.max_state()
     if running and running.get("fans") == args.fans:
         boost_error = start_powerd() if boost else stop_powerd()
         eco.emit({"ok": True, "noop": True, "state": eco.max_public(running),
                   "gpu_boost": os.path.exists(eco.POWERD_FLAG),
-                  "gpu_boost_error": boost_error, "gpu_profile": gpu_report}, args)
+                  "gpu_boost_error": boost_error,
+                  "gpu_profile": gpu_profile_apply(gpu_profile)}, args)
         return 0
     if running or unit_active():
         stop_unit("restart")
@@ -1083,18 +1081,33 @@ def cmd_on(args):
     state = wait_for_state()
     if state is None:
         last = eco.read_json(eco.MAX_LAST_FILE) or {}
-        eco.gpu_profile_give_back()       # Max did not start: nothing to hold it for
         return fail(args, last.get("reason") or "keep-alive did not start")
     # Dynamic Boost is extra: Max runs without it, the widget says why not.
     boost_error = start_powerd() if boost else None
+    # The LACT profile last, with the keeper up: taken now, its cleanup is
+    # what gives it back whenever the unit ends.
+    gpu_report = gpu_profile_apply(gpu_profile)
     if eco.max_state() is None:
         # The keeper ended in the meantime and its cleanup has run already;
-        # nothing would stop a daemon started after it.
+        # nothing would stop a daemon started after it, or give the profile
+        # back.
         stop_powerd()
+        eco.gpu_profile_give_back()
     eco.emit({"ok": True, "state": eco.max_public(state),
               "gpu_boost": os.path.exists(eco.POWERD_FLAG),
               "gpu_boost_error": boost_error, "gpu_profile": gpu_report}, args)
     return 0
+
+
+def gpu_profile_apply(name):
+    """The dGPU's LACT profile as asked: `name` taken, or - with none asked -
+    a profile Max took earlier given back. Returns the report for the
+    caller; a failure here does not end Max, the widget shows it."""
+    if name:
+        ok, err = eco.gpu_profile_take(name)
+    else:
+        ok, err, _ = eco.gpu_profile_give_back()
+    return {"want": name or None, "ok": ok, "error": err}
 
 
 @locked

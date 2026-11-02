@@ -1626,32 +1626,50 @@ check("status while off without limits shows none and no window",
 
 # The kernel keeps the nearest window the hardware can hold.
 k_tau = next(k for k in eco.KNOBS if k["id"] == "rapl_tau")
+# What the kernel read back after the write is the value to hold...
+check("rounded: what the kernel kept passes", eco.compare_knob(k_tau, "28000000", "27983872", "27983872")[0] == "pass")
+check("rounded: anything else fails", eco.compare_knob(k_tau, "28000000", "27983872", "28000000")[0] == "fail")
+# ...and without that record, the rounding's reach stands in.
 check("rounded: 27.98 s passes for 28 s", eco.compare_knob(k_tau, "28000000", "27983872")[0] == "pass")
+check("rounded: 63.96 s passes for 79 s", eco.compare_knob(k_tau, "79000000", "63963136")[0] == "pass")
 check("rounded: 20 s does not", eco.compare_knob(k_tau, "28000000", "20000000")[0] == "fail")
+check("rounded: nor anything above", eco.compare_knob(k_tau, "28000000", "29000000")[0] == "fail")
 check("rounded: garbage fails rather than raises", eco.compare_knob(k_tau, "28000000", "x")[0] == "fail")
+
+# The kernel keeps the largest window the hardware can hold that is not
+# above the one written: 9 s becomes 8 s, 79 s 63.96 s (time unit 976 us).
+ROUNDS = {"28000000": "27983872", "9000000": "8000000", "79000000": "63963136"}
 
 
 def rounding_write(path, value):
-    if path.endswith("time_window_us") and value == "28000000":
-        return real_write_path(path, "27983872")
+    if path.endswith("time_window_us") and value in ROUNDS:
+        return real_write_path(path, ROUNDS[value])
     return real_write_path(path, value)
 
 
 eco.write_path = rounding_write
-res = capture(eco.cmd_on, args(level="gentle", tau=28))
+for secs, kept in ((28, "27983872"), (9, "8000000"), (79, "63963136")):
+    res = capture(eco.cmd_on, args(level="gentle", tau=secs))
+    check(f"a window of {secs} s kept as {int(kept) / 1e6:g} s passes the apply",
+          res["ok"] and val("rapl_tau") == kept, (res["selftest"], val("rapl_tau")))
+    st = capture(eco.cmd_status, args())
+    check("... and counts as at target in the status",
+          next(k for k in st["knobs"] if k["id"] == "rapl_tau")["at_eco"] is True)
+    res = capture(eco.cmd_on, args(level="gentle", tau=secs))
+    check("... and is not repaired as drift", res.get("noop") is True, res)
+    check("... and the standalone self-test agrees",
+          capture(eco.cmd_selftest, args())["pass"] is True)
+    capture(eco.cmd_off, args())
+    check("off puts the old window back", val("rapl_tau") == "55967744", val("rapl_tau"))
 eco.write_path = real_write_path
-check("a rounded window passes the apply", res["ok"] and val("rapl_tau") == "27983872", res)
-st = capture(eco.cmd_status, args())
-check("... and counts as at target in the status",
-      next(k for k in st["knobs"] if k["id"] == "rapl_tau")["at_eco"] is True)
-res = capture(eco.cmd_on, args(level="gentle", tau=28))
-check("... and is not repaired as drift", res.get("noop") is True, res)
-capture(eco.cmd_off, args())
-check("off puts the old window back", val("rapl_tau") == "55967744", val("rapl_tau"))
 
 ns = argparse.Namespace
 check("bounds: PL1 above the top is refused", "pl1" in (eco.check_limits(ns(pl1=300, pl2=None, tau=None)) or ""))
 check("bounds: PL2 under PL1 is refused", "pl2" in (eco.check_limits(ns(pl1=40, pl2=30, tau=None)) or ""))
+check("bounds: PL2 alone under the level's PL1 is refused (gentle: 35 W)",
+      "35" in (eco.check_limits(ns(level="gentle", pl1=None, pl2=25, tau=None)) or ""))
+check("bounds: PL2 alone over the level's PL1 is fine (deepest: 20 W)",
+      eco.check_limits(ns(level="deepest", pl1=None, pl2=25, tau=None)) is None)
 check("bounds: a window over two minutes is refused", "tau" in (eco.check_limits(ns(pl1=None, pl2=None, tau=500)) or ""))
 check("bounds: nothing given is fine", eco.check_limits(ns(pl1=None, pl2=None, tau=None)) is None)
 check("bounds: 30/40/28 is fine", eco.check_limits(ns(pl1=30, pl2=40, tau=28)) is None)
@@ -1765,14 +1783,13 @@ check("with clocks: the P0 offsets and their ranges",
       and info["clocks"]["core_locked"] == [210, 2197], info["clocks"])
 REQUESTS.clear()
 st = capture(eco.cmd_status, args())
-check("the routine status asks for the profiles only",
-      st["lact"]["available"] and st["lact"]["clocks"] is None
-      and all(r["command"] != "device_clocks_info" for r in REQUESTS), REQUESTS)
+check("the routine status asks LACT nothing at all",
+      st["lact"] is None and REQUESTS == [], (st["lact"], REQUESTS))
 REQUESTS.clear()
 st = capture(eco.cmd_status, args(deep=True))
-check("deep with the card asleep: still no driver call",
-      st["lact"]["clocks"] is None and all(r["command"] != "device_clocks_info" for r in REQUESTS),
-      REQUESTS)
+check("deep with the card asleep: the profiles, no driver call",
+      st["lact"]["available"] and st["lact"]["clocks"] is None
+      and all(r["command"] != "device_clocks_info" for r in REQUESTS), REQUESTS)
 pathlib.Path(eco.DGPU, "power", "runtime_status").write_text("active")
 st = capture(eco.cmd_status, args(deep=True))
 check("deep with the card awake: the offsets are read",
@@ -1841,6 +1858,34 @@ check("give back with no record is nothing to do", eco.gpu_profile_give_back() =
 ok, err = eco.gpu_profile_take("nope")
 check("a take of an unknown profile fails and records nothing",
       not ok and "nope" in err and not os.path.exists(eco.GPU_PROFILE_FILE), (ok, err))
+REQUESTS.clear()
+check("a name is checked against LACT's list without selecting anything",
+      eco.lact_profile_known("Quiet") == (True, None)
+      and eco.lact_profile_known("default") == (True, None)
+      and "nope" in eco.lact_profile_known("nope")[1]
+      and all(r["command"] == "list_profiles" for r in REQUESTS), REQUESTS)
+
+# Another vendor's card: LACT answers, the profiles apply, no offsets.
+LACT_DEVICES_NV = True
+_real_reply = lact_reply
+
+
+def amd_reply(req):
+    if req["command"] == "list_devices" and not LACT_DEVICES_NV:
+        return {"status": "ok", "data": [{"id": "1002:744C-1002:0E3B-0000:03:00.0",
+                                          "name": "Radeon RX 7900", "device_type": "Dedicated"}]}
+    return _real_reply(req)
+
+
+lact_reply = amd_reply
+LACT_DEVICES_NV = False
+info = eco.lact_info(clocks=True)
+check("no NVIDIA card in LACT: available, profiles, no device and no clocks",
+      info["available"] and info["profiles"] and info["device"] is None and info["clocks"] is None,
+      info)
+res = capture(eco.cmd_gpu, args(gpu_cmd="offset", core=100, mem=None))
+check("... and an offset is refused plainly", res["ok"] is False and "NVIDIA" in res["reason"], res)
+LACT_DEVICES_NV = True
 
 # lactd gone, its socket file left behind: a path nobody listens on.
 srv.shutdown(socket.SHUT_RDWR)
@@ -1856,7 +1901,7 @@ check("... and gpu commands refuse", capture(eco.cmd_gpu, args(gpu_cmd="keep"))[
 os.remove(SOCK)
 check("no socket at all: not installed",
       eco.lact_available()[0] is False and "not installed" in eco.lact_available()[1])
-st = capture(eco.cmd_status, args())
+st = capture(eco.cmd_status, args(deep=True))
 check("the status still works without LACT", st["lact"]["available"] is False and st["mode"] == "normal")
 cleanup()
 

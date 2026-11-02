@@ -124,9 +124,10 @@ limit binds, is touched only when set. They are RAPL knobs like the level's
 own: recorded before the write, restored exactly by Normal, verified by the
 self-test (the window with a tolerance, since the hardware holds it as
 `2^Y × (1 + Z/4)` time units and 28 s reads back as 27.98 s), and put back
-when the firmware rewrites them. The helper takes 5..250 W and 1..120 s and
-refuses a burst limit under the sustained one. An Eco that is on takes a
-changed setting at once, in the one call that reverts the old values first.
+when the firmware rewrites them. The helper takes whole numbers, 5..250 W
+and 1..120 s, and refuses a burst limit under the sustained one, yours or
+the level's. An Eco that is on takes a changed setting at once, in the one
+call that reverts the old values first.
 
 Intel's RAPL has no PL0: the kernel exposes PL1 (`long_term`), PL2
 (`short_term`) and PL4 (`peak_power`, not written). Raising the limits
@@ -156,17 +157,19 @@ not answer:
   LACT then waits for **Keep**, and puts the previous offsets back by
   itself when it does not come within the time it names (the popup counts
   down, with **Revert** to do it sooner). So a value that hangs the GPU is
-  gone at the next boot. The offsets are asked of the driver like
-  `nvidia-smi` is: with `--deep` only, and only while the card is awake
-  anyway.
+  gone at the next boot. LACT is asked with `--deep` only, like
+  `nvidia-smi`, so the routine poll stays sysfs reads; the offsets go to
+  the driver and come only while the card is awake anyway. On another
+  vendor's card the profiles still apply; the offsets are NVIDIA's.
 * **Max** can select a LACT profile for the GPU ("GPU profile in Max" in
   the settings, the row under Dynamic Boost in the Max card): an overclock
   you defined in LACT, taken when Max starts, with the profile in force and
   its auto-switch recorded in `/run/ecomode/gpu-profile.json`, and put
-  back when Max ends: by Normal, by the unit's `ExecStopPost` after a
-  logout or a crash, and by a start that failed. A name LACT does not list
-  refuses Max. The switch happens in `ecomode-max` without restarting its
-  keeper, so changing the choice while Max runs costs one call.
+  back when Max ends: by Normal and by the unit's `ExecStopPost` after a
+  logout, a crash or a restart (a new fan mode), so it is taken only once
+  the keeper runs. A name LACT does not list refuses Max. The switch
+  happens in `ecomode-max` without restarting its keeper, so changing the
+  choice while Max runs costs one call.
 
 Clock offsets apply to every P-state at once, and an unstable one hangs
 the card: raise in small steps and test under load. The Eco clock caps

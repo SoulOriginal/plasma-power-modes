@@ -472,9 +472,13 @@ t("eco on carries the settings' limits, in range only", () => {
     assert.deepEqual(m.commandsFor("normal", "eco", { ...o, pl1: 300, pl2: 3, tau: 500 }), [ECO_ON])
     assert.deepEqual(m.commandsFor("normal", "eco", { ...o, pl1: "30; reboot", tau: 28 }),
                      [ECO_ON + " --tau 28"])
-    // a burst limit under the sustained one would be refused by the helper
+    // a burst limit under the sustained one would be refused by the helper:
+    // yours, or the level's own (gentle 35 W, deepest 20 W)
     assert.deepEqual(m.commandsFor("normal", "eco", { ...o, pl1: 40, pl2: 30 }),
                      [ECO_ON + " --pl1 40"])
+    assert.deepEqual(m.commandsFor("normal", "eco", { ...o, pl2: 25 }), [ECO_ON])
+    assert.deepEqual(m.commandsFor("normal", "eco", { ...o, level: "deepest", pl2: 25 }),
+                     [ECO_ON.replace("gentle", "deepest") + " --pl2 25"])
 })
 t("eco -> eco with the limits already applied asks for nothing; changed ones re-apply", () => {
     const running = { mode: "eco", level: "gentle", max_pct: 40, limits: { pl1: 30, tau: 28 } }
@@ -507,9 +511,11 @@ t("max on selects the LACT profile, quoted for the shell", () => {
 })
 t("GPU clocks card lines", () => {
     const lact = { available: true, profiles: ["Overclock", "Quiet"], current: "Overclock",
-                   auto_switch: false,
+                   auto_switch: false, device: { id: "10DE:2520", name: "RTX 3060 Laptop" },
                    clocks: { core: { current: 100, min: -1000, max: 1000 },
                              mem: { current: 180, min: -2000, max: 6000 } } }
+    assert.match(m.lactClocksNote({ ...lact, device: null, clocks: null }, { runtime_status: "active" }),
+                 /no NVIDIA card/)
     assert.equal(m.lactSummary(lact), "profile Overclock · core +100 MHz · memory +180 MHz")
     assert.equal(m.lactSummary({ ...lact, current: null, auto_switch: true, clocks: null }),
                  "profile default (auto)")

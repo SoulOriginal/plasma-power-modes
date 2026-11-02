@@ -2773,28 +2773,70 @@ def fake_profiles():
     return LACT_NAMES, LACT_STATE["current"], LACT_STATE["auto"], None
 
 
+LACT_LOG = []
+
+
 def fake_set_profile(name):
     want = None if name == "default" else name
     if want is not None and want not in LACT_NAMES:
         return False, f"LACT has no profile named {want!r}", False
     LACT_STATE.update(current=want, auto=False)
+    LACT_LOG.append(("take", want))
     return True, None, True
 
 
 def fake_lact_call(cmd, a=None):
     if cmd == "set_profile":
         LACT_STATE.update(current=a["name"], auto=a["auto_switch"])
+        LACT_LOG.append(("back", a["name"]))
         return None, None
     return None, f"unexpected {cmd}"
 
 
 eco.lact_profiles, eco.lact_set_profile, eco.lact_call = fake_profiles, fake_set_profile, fake_lact_call
+
+
+def max_states(*first):
+    """eco.max_state answering `first` in turn, then a live keeper: what
+    `on` sees before and after the start it makes."""
+    answers = iter(first)
+    eco.max_state = lambda: next(answers, {"pid": 1, "fans": "auto", "state": "active"})
+
+
+max_states(None)
 code, res = capture(mx.cmd_on, cli_args(gpu_profile="Quiet"))
 rec_file = eco.read_json(eco.GPU_PROFILE_FILE)
 check("on --gpu-profile selects it, records the prior one, starts Max",
       code == 0 and LACT_STATE == {"current": "Quiet", "auto": False}
       and rec_file == {"prior": "Overclock", "prior_auto": True, "want": "Quiet"}
       and len(started(rec)) > 0 and res["gpu_profile"]["want"] == "Quiet", (res, rec_file, LACT_STATE))
+check("... taken after the keeper started, not before",
+      rec.calls.index(started(rec)) < len(rec.calls) and LACT_LOG == [("take", "Quiet")], LACT_LOG)
+
+# A restart (another fan mode while Max runs) stops the unit, whose cleanup
+# gives that session's profile back; the new session takes it again, after.
+real_sh = mx.sh
+
+
+def sh_with_cleanup(cmd, *a, **kw):
+    if list(cmd[:2]) == ["systemctl", "stop"]:
+        eco.gpu_profile_give_back()
+    return real_sh(cmd, *a, **kw)
+
+
+mx.sh = sh_with_cleanup
+mx.unit_active = lambda: True
+max_states({"pid": 1, "fans": "max", "state": "active"})
+LACT_LOG.clear()
+code, res = capture(mx.cmd_on, cli_args(fans="auto", gpu_profile="Quiet"))
+rec_file = eco.read_json(eco.GPU_PROFILE_FILE)
+check("a restart gives the profile back through the cleanup and takes it again after",
+      code == 0 and LACT_LOG == [("back", "Overclock"), ("take", "Quiet")]
+      and LACT_STATE == {"current": "Quiet", "auto": False}
+      and rec_file == {"prior": "Overclock", "prior_auto": True, "want": "Quiet"},
+      (res, LACT_LOG, LACT_STATE, rec_file))
+mx.sh = real_sh
+mx.unit_active = lambda: False
 eco.max_state = lambda: {"pid": 1, "fans": "auto", "state": "active"}
 code, res = capture(mx.cmd_on, cli_args(gpu_profile="default"))
 check("another profile while Max runs: taken without a restart, the prior kept",
@@ -2823,10 +2865,12 @@ check("cleanup after a crash or logout gives it back too",
       code == 0 and LACT_STATE == {"current": "Overclock", "auto": True}
       and not os.path.exists(eco.GPU_PROFILE_FILE), LACT_STATE)
 mx.wait_for_state = lambda timeout=3.0, step=0.1: None
+LACT_LOG.clear()
+max_states(None)
 code, res = capture(mx.cmd_on, cli_args(gpu_profile="Quiet"))
-check("a keeper that fails to start gives the profile back",
+check("a keeper that fails to start never took the profile",
       code == 1 and LACT_STATE == {"current": "Overclock", "auto": True}
-      and not os.path.exists(eco.GPU_PROFILE_FILE), (res, LACT_STATE))
+      and LACT_LOG == [] and not os.path.exists(eco.GPU_PROFILE_FILE), (res, LACT_STATE, LACT_LOG))
 check("without the option nothing asks LACT at all",
       (LACT_STATE.update(current="Quiet", auto=False),
        capture(mx.cmd_on, cli_args()), LACT_STATE)[2] == {"current": "Quiet", "auto": False})

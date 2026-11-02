@@ -281,7 +281,7 @@ def limits_from_args(args):
     for arg, knob_id in LIMIT_ARGS.items():
         value = getattr(args, arg, None)
         if value is not None:
-            out[knob_id] = str(int(round(float(value) * 1_000_000)))
+            out[knob_id] = str(int(value) * 1_000_000)
     return out
 
 
@@ -309,9 +309,17 @@ def check_limits(args):
     tau = getattr(args, "tau", None)
     if tau is not None and not tlo <= tau <= thi:
         return f"--tau must be {tlo}..{thi} s"
+    # A burst limit under the sustained one: yours, or the level's own when
+    # only the burst limit is given.
     pl1, pl2 = getattr(args, "pl1", None), getattr(args, "pl2", None)
-    if pl1 is not None and pl2 is not None and pl2 < pl1:
-        return "--pl2 must not be below --pl1"
+    if pl2 is not None:
+        floor = pl1
+        if floor is None:
+            knob = next(k for k in KNOBS if k["id"] == "rapl_pl1")
+            raw = eco_value(knob, DEFAULT_MAX_PCT, getattr(args, "level", DEFAULT_LEVEL))
+            floor = int(raw) / 1_000_000 if raw else None
+        if floor is not None and pl2 < floor:
+            return f"--pl2 must not be below PL1 ({floor:g} W)"
     return None
 
 # Deliberately NOT included, after verifying each on this machine:
@@ -2078,7 +2086,8 @@ def cpu_avg_mhz():
 # that hangs the GPU is thereby gone at the next boot). Without lactd every
 # call here says so and the widget hides the section.
 LACT_SOCKET = "/run/lactd.sock"
-LACT_TIMEOUT_S = 5
+# A lactd that hangs must not hold `status` for long: the popup polls it.
+LACT_TIMEOUT_S = 2
 LACT_DEFAULT = "default"       # the CLI's name for LACT's own (unnamed) profile
 # Published by ecomode-max: the LACT profile before Max selected its own.
 GPU_PROFILE_FILE = os.path.join(STATE_DIR, "gpu-profile.json")
@@ -2173,8 +2182,11 @@ def lact_clocks(dev_id):
 
 
 def lact_info(clocks=False):
-    """What LACT holds for the dGPU: its profiles and the one in force, and
-    with `clocks` the offsets in effect (that goes to the driver)."""
+    """What LACT holds for the dGPU: its profiles and the one in force, the
+    NVIDIA card it lists (None on another vendor's: the profiles still
+    apply, the offsets here are NVIDIA's), and with `clocks` the offsets in
+    effect (that goes to the driver). Asked with `status --deep` only: the
+    routine poll stays sysfs reads."""
     ok, why = lact_available()
     info = {"available": ok, "error": why, "profiles": [], "current": None,
             "auto_switch": None, "device": None, "clocks": None,
@@ -2192,6 +2204,17 @@ def lact_info(clocks=False):
         if clocks:
             info["clocks"] = lact_clocks(dev_id)
     return info
+
+
+def lact_profile_known(name):
+    """(ok, err): whether LACT lists `name` (LACT_DEFAULT: its own), without
+    selecting it."""
+    names, _, _, err = lact_profiles()
+    if err:
+        return False, err
+    if name in (LACT_DEFAULT, "", None) or name in names:
+        return True, None
+    return False, f"LACT has no profile named {name!r}"
 
 
 def lact_set_profile(name):
@@ -2362,9 +2385,11 @@ def cmd_status(args):
         "cpu": cpu_info(),
         "dgpu": dgpu,
         "gpu_caps_target": GPU_CAPS.get(level),
-        # The offsets go to the driver, so they are asked as nvidia-smi is:
-        # with --deep, and only while the card is awake anyway.
-        "lact": lact_info(clocks=args.deep and dgpu["runtime_status"] == "active"),
+        # LACT is asked with --deep only (the popup open), like nvidia-smi:
+        # the routine poll stays sysfs reads. The offsets go to the driver,
+        # so they come only while the card is awake anyway.
+        "lact": (lact_info(clocks=dgpu["runtime_status"] == "active")
+                 if args.deep else None),
         # Recorded at apply time by the privileged path; readable here
         # because the state file is world-readable while energy_uj is not.
         "power_before": (state or {}).get("power_before"),
@@ -2471,7 +2496,7 @@ def cmd_on(args):
     })
     gpu = gpu_on(level)
 
-    verdict = selftest("on", max_pct, level, limits)
+    verdict = selftest("on", max_pct, level, limits, written)
     emit({"ok": not failed and verdict["pass"], "level": level,
           "limits": limits_public(limits),
           "switched": switched,
@@ -2538,7 +2563,7 @@ def reapply(state, args):
     if not repaired and not failed:
         emit({"ok": True, "noop": True, "msg": "already on"}, args)
         return 0
-    verdict = selftest("on", max_pct, level, limits)
+    verdict = selftest("on", max_pct, level, limits, state.get("written"))
     ok = not failed and verdict["pass"]
     emit({"ok": ok, "level": level, "repaired": sorted(set(repaired)),
           "failed": failed, "selftest": verdict}, args)
@@ -2603,11 +2628,12 @@ def cmd_off(args):
     return 0 if (not failed and verdict["pass"]) else 1
 
 
-def compare_knob(knob, target, current):
+def compare_knob(knob, target, current, kept=None):
     """Verify one knob. Returns (status, note); status is pass/fail/skipped.
 
     A naive written == read check gives false results on some knobs, so each
-    declares its own comparator.
+    declares its own comparator. `kept` is what the kernel read back right
+    after Eco's write (the state's `written`), for the knobs it rounds.
     """
     if current is None:
         return "skipped", "not readable on this machine"
@@ -2634,11 +2660,17 @@ def compare_knob(knob, target, current):
         return "pass", None
 
     if mode == "rounded":
-        # The kernel keeps the nearest value the hardware can hold (the PL1
-        # window is 2^Y * (1 + Z/4) time units), so within a tenth is the
-        # write that was asked for; further off, something else wrote it.
+        # The kernel keeps the largest value the hardware can hold that is
+        # not above the one written (the PL1 window is 2^Y * (1 + Z/4) time
+        # units: 9 s becomes 8 s, 79 s 63.96 s). What it read back right
+        # after Eco's write is therefore the value to hold. Without that
+        # record (an older state) the rounding's reach stands in: down to
+        # 4/5 of the target, a little more with the time unit's own grain.
+        if kept is not None:
+            return ("pass", None) if current == kept else ("fail", "reads back " +
+                                                               humanize(knob, current))
         try:
-            close = abs(int(current) - int(target)) <= max(1, int(target) // 10)
+            close = 0.78 * int(target) <= int(current) <= int(target)
         except (TypeError, ValueError):
             close = False
         return ("pass", None) if close else ("fail", "reads back " +
@@ -2648,15 +2680,18 @@ def compare_knob(knob, target, current):
                                                      humanize(knob, current))
 
 
-def selftest(expect, max_pct, level, limits=None):
-    """After apply: every applied knob must verify under its comparator."""
+def selftest(expect, max_pct, level, limits=None, written=None):
+    """After apply: every applied knob must verify under its comparator;
+    `written` is what the kernel kept of each write (the state's record)."""
     checks = []
     for knob in KNOBS:
         if not actionable(knob, level, limits):
             continue
         target = eco_value(knob, max_pct, level, limits)
         current = read_knob(knob)
-        status, note = compare_knob(knob, target, current)
+        paths = expand(knob)
+        kept = (written or {}).get(paths[0]) if len(paths) == 1 else None
+        status, note = compare_knob(knob, target, current, kept)
         checks.append({
             "id": knob["id"], "label": knob["label"],
             "want": humanize(knob, target), "got": humanize(knob, current),
@@ -2800,7 +2835,8 @@ def cmd_selftest(args):
     state = load_state()
     if state:
         verdict = selftest("on", state.get("max_pct", DEFAULT_MAX_PCT),
-                           state.get("level", DEFAULT_LEVEL), state_limits(state))
+                           state.get("level", DEFAULT_LEVEL), state_limits(state),
+                           state.get("written"))
         verdict["applicable"] = True
     else:
         # Reporting "passed, 0 checks" here would be a lie dressed as a
@@ -3037,14 +3073,17 @@ def main():
 def add_limit_args(parser):
     lo, hi = PL_RANGE_W
     tlo, thi = TAU_RANGE_S
-    parser.add_argument("--pl1", type=float, default=None,
+    # Whole numbers: RAPL holds the limits in eighths of a watt, and the
+    # self-test wants the value it wrote back as it is.
+    parser.add_argument("--pl1", type=int, default=None,
                         help=f"sustained power limit in W, {lo}..{hi}, over the "
                              "level's own")
-    parser.add_argument("--pl2", type=float, default=None,
+    parser.add_argument("--pl2", type=int, default=None,
                         help=f"burst power limit in W, {lo}..{hi}, over the "
-                             "level's own (at gentle too)")
-    parser.add_argument("--tau", type=float, default=None,
-                        help=f"PL1 time window in s, {tlo}..{thi}")
+                             "level's own (at gentle too); not below PL1")
+    parser.add_argument("--tau", type=int, default=None,
+                        help=f"PL1 time window in s, {tlo}..{thi} (the hardware "
+                             "keeps the nearest it can, not above)")
 
 
 if __name__ == "__main__":

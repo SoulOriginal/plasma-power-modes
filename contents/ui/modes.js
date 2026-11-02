@@ -13,6 +13,8 @@ var LEVELS = ["gentle", "deep", "deepest"]
 // unsaid rather than sent.
 var PL_RANGE_W = [5, 250]
 var TAU_RANGE_S = [1, 120]
+// The levels' own PL1, the floor a burst limit alone is checked against.
+var LEVEL_PL1 = { gentle: 35, deep: 25, deepest: 20 }
 
 // A string as one shell word: LACT profile names are the user's own and go
 // through the executable engine's shell.
@@ -28,8 +30,10 @@ function limitsOf(o) {
     var tau = Math.round(Number(o.tau)) || 0
     if (pl1 >= PL_RANGE_W[0] && pl1 <= PL_RANGE_W[1]) out.pl1 = pl1
     if (pl2 >= PL_RANGE_W[0] && pl2 <= PL_RANGE_W[1]) out.pl2 = pl2
-    // The helper refuses a burst limit under the sustained one.
-    if (out.pl1 !== undefined && out.pl2 !== undefined && out.pl2 < out.pl1) delete out.pl2
+    // The helper refuses a burst limit under the sustained one, yours or
+    // the level's.
+    var floor = out.pl1 !== undefined ? out.pl1 : (LEVEL_PL1[o.level] || LEVEL_PL1.gentle)
+    if (out.pl2 !== undefined && out.pl2 < floor) delete out.pl2
     if (tau >= TAU_RANGE_S[0] && tau <= TAU_RANGE_S[1]) out.tau = tau
     return out
 }
@@ -435,6 +439,9 @@ function lactClocksNote(l, dgpu) {
     var c = l.clocks
     if (c && !c.error && (c.core || c.mem)) return ""
     if (c && c.error) return c.error
+    if (!l.device)
+        return "LACT lists no NVIDIA card here: the profiles still apply, the offsets "
+               + "on this card are not read."
     if (dgpu && dgpu.runtime_status === "suspended")
         return "The offsets are read while the GPU is awake; it is asleep now."
     return "Offsets not read yet."

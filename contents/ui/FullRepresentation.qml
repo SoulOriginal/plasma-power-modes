@@ -711,6 +711,13 @@ Item {
                 readonly property bool readable: core !== null || mem !== null
                 readonly property int secondsLeft: root.gpuPending
                     ? Math.max(0, Math.round(root.gpuPending.until - root.gpuNow)) : 0
+                // A typed value breaks the spin box's binding; the offsets
+                // in force are put back in whenever they change (Keep,
+                // Revert, another profile), not on every status read.
+                readonly property int coreNow: core ? core.current : 0
+                readonly property int memNow: mem ? mem.current : 0
+                onCoreNowChanged: coreSpin.value = coreNow
+                onMemNowChanged: memSpin.value = memNow
 
                 PC3.Label {
                     text: "LACT profile"
