@@ -110,6 +110,11 @@ class FakeHw:
     def read_fans(self):
         return self.rpms
 
+    def release(self):
+        self._log(("pwm", "2"))
+        self.pwm = "2"
+        return True, None
+
 
 class FakePpd:
     """Models power-profiles-daemon: a hold switches the profile to the held
@@ -910,6 +915,19 @@ hw.writes.clear()
 for _ in range(mx.FAN_STALL_POLLS):
     w.poll(80, rf([4800, 5100]), max_running=False)
 check("fans turning when hot: nothing to do", hw.writes == [], hw.writes)
+for _ in range(mx.FAN_WATCH_COOL_POLLS - 1):
+    w.poll(54, rf([4800, 5100]), max_running=False)
+w.poll(57, rf([4800, 5100]), max_running=False)
+for _ in range(mx.FAN_WATCH_COOL_POLLS - 1):
+    w.poll(54, rf([4800, 5100]), max_running=False)
+check("cool but not for a whole minute in a row: still full speed", hw.writes == [], hw.writes)
+w.poll(54, rf([4800, 5100]), max_running=False)
+check("a minute at 55 °C or below: fans back to automatic, not full speed until reboot",
+      hw.writes == [("pwm", "2")] and store.records[-1]["state"] == "released", (hw.writes, store.records))
+hw.writes.clear()
+for _ in range(mx.FAN_STALL_POLLS):
+    w.poll(90, rf([0, 0]), max_running=False)
+check("...and it keeps watching: a new stall runs them up again", hw.writes == [("pwm", "0")], hw.writes)
 
 for can_auto in (False, True):
     w, hw, store, reads, rf = watch(can_auto=can_auto)

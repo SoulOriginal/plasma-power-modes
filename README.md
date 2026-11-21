@@ -246,8 +246,12 @@ earlier. The same driver would do it on the 16-wf0. So:
   driver it starts watching by itself. While it watches it reads the CPU
   temperature every 5 s and the fans only at 75 °C or more: about 0.01 %
   of one core and 20 MiB of memory. On a stall it runs the fans at full
-  speed and checks the tachometers; the popup's Laptop card shows what it
-  found (`journalctl -t ecomode-fanwatch` has the details).
+  speed and checks the tachometers, and once the CPU has stayed at 55 °C
+  or below for a minute it puts them back to automatic and keeps watching;
+  the popup's Laptop card shows what it found (`journalctl -t
+  ecomode-fanwatch` has the details). Measured on the OMEN 16-ap0xxx with
+  Linux 7.2: after boot its fans stayed at 0 rpm under full CPU load up to
+  78 °C until the watch ran them up.
 
 ### Battery care
 

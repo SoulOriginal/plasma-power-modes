@@ -308,6 +308,8 @@ t("fan watch record: what it found, in the popup", () => {
     assert.match(m.fanStallText({ fan_stall: { state: "checking", temp_c: 90, at: 0 } }), /full speed/)
     assert.match(m.fanStallText({ fan_stall: { state: "stalled", temp_c: 91, at: 0 } }),
                  /stopped at 91 °C.*full speed/)
+    assert.match(m.fanStallText({ fan_stall: { state: "released", temp_c: 78, at: 0 } }),
+                 /stopped at 78 °C.*automatic again/)
     assert.match(m.fanStallText({ fan_stall: { state: "unreadable", temp_c: 88, at: 0 } }),
                  /cannot read the fans/)
 })

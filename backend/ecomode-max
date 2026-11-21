@@ -147,6 +147,13 @@ FAN_BLIND_POLLS = 6
 # tachometers reads 0 rpm at any speed), not proof that they stopped - but
 # a guard that cannot see ends Max all the same.
 FAN_PROVE_POLLS = 3
+# The fan watch outside Max hands the fans back once the package has stayed
+# at FAN_WATCH_COOL_C or below for FAN_WATCH_COOL_POLLS (a minute): full
+# speed until a reboot would be the driver's keep-alive, not a choice. Where
+# the watch runs, automatic is the same 0 rpm the machine booted with, and
+# the watch goes on watching for the next stall.
+FAN_WATCH_COOL_C = 55
+FAN_WATCH_COOL_POLLS = 12
 
 POWERD = "nvidia-powerd.service"
 GPU_SCAN_SECS = 30      # sampler: how often it looks who holds the dGPU
@@ -548,6 +555,7 @@ class FanWatch:
         self.prove_polls = None
         self.stall_temp = None
         self.done = False
+        self.cool_polls = None      # after a proven stall: polls at or below FAN_WATCH_COOL_C
 
     def _record(self, state, **extra):
         self.store.save_fan_stall(dict(state=state, at=int(self.clock.time()),
@@ -565,6 +573,8 @@ class FanWatch:
             return True
         if self.prove_polls is not None:
             return self._prove(read_fans() or [])
+        if self.cool_polls is not None:
+            return self._cool_down(temp_c)
         if temp_c is None or temp_c < FAN_STALL_C:
             self.stall_polls = 0
             return True
@@ -582,11 +592,27 @@ class FanWatch:
         print(f"fans at 0 rpm at {temp_c} °C: set to full speed", flush=True)
         return True
 
+    def _cool_down(self, temp_c):
+        """Full speed until the package has been cool for a minute, then
+        automatic again, and back to watching."""
+        if temp_c is None or temp_c > FAN_WATCH_COOL_C:
+            self.cool_polls = 0
+            return True
+        self.cool_polls += 1
+        if self.cool_polls < FAN_WATCH_COOL_POLLS:
+            return True
+        ok, err = self.hw.release()
+        self.cool_polls = None
+        self._record("released", fans="automatic" if ok else f"still at full speed: {err}")
+        print(f"cooled to {temp_c} °C: fans back to automatic", flush=True)
+        return True
+
     def _prove(self, rpms):
         self.prove_polls += 1
         if any(r > 0 for r in rpms):
             self.prove_polls = None
             self.stall_polls = 0
+            self.cool_polls = 0
             self._record("stalled", fans="full speed")
             print(f"fans had stopped at {self.stall_temp} °C; they turn at full speed now",
                   flush=True)
@@ -727,6 +753,14 @@ class SysfsHw:
         if not self.pwm_path:
             return False, "no hp fan control"
         return eco.write_path(self.pwm_path, value)
+
+    def release(self):
+        """pwm1_enable=2 for the fan watch alone. It runs only where the
+        driver zeroes the fan targets, so this is the same 0 rpm the machine
+        booted with - written only once the package has cooled down."""
+        if not self.pwm_path:
+            return False, "no hp fan control"
+        return eco.write_path(self.pwm_path, FANS_AUTO)
 
     def fans_at_max(self):
         """What the EC says: True while it holds full speed, False on its own

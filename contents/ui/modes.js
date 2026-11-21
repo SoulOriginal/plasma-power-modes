@@ -340,6 +340,9 @@ function fanStallText(st) {
     if (r.state === "stalled")
         return "Fans had stopped at " + r.temp_c + " °C" + when +
                "; the fan watch runs them at full speed"
+    if (r.state === "released")
+        return "Fans had stopped at " + r.temp_c + " °C" + when +
+               "; full speed until the CPU cooled, automatic again"
     if (r.state === "unreadable")
         return "This kernel cannot read the fans (0 rpm even at full speed" + when +
                "): the fan watch is off until reboot"
