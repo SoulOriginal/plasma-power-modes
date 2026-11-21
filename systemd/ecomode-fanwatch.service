@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=Fan stall watch: full speed when the fans stop on a hot CPU (ecomode)
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ecomode-max fan-watch
+Restart=on-failure
+RestartSec=30
+SyslogIdentifier=ecomode-fanwatch
+# Reads the CPU temperature every 5 s and, only when it is hot, the hp fans;
+# writes pwm1_enable only on a stall, and its record in /run/ecomode.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RuntimeDirectory=ecomode
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

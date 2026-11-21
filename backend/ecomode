@@ -79,6 +79,9 @@ POWERD_FLAG = os.path.join(STATE_DIR, "powerd-started")
 # Written by Max's fan stall guard when it ended Max: no Max until a reboot
 # clears /run (max_support).
 MAX_STALL_FLAG = os.path.join(STATE_DIR, "max-stalled")
+# Written by the fan watch (ecomode-max fan-watch, ecomode-fanwatch.service),
+# the same stall guard outside Max: what it found and did, for the popup.
+FAN_STALL_FILE = os.path.join(STATE_DIR, "fan-stall.json")
 
 # Boards Max runs on.
 #  8BAB  OMEN 16-wf0: the EC drops the user-selected thermal profile 120 s
@@ -2251,6 +2254,7 @@ def cmd_status(args):
         "battery": battery_info(),
         "board": read_path(BOARD_NAME),
         "wifi": wifi_info(),
+        "fan_stall": read_json(FAN_STALL_FILE),
     })
     emit(result, args)
     return 0

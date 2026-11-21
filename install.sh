@@ -15,6 +15,7 @@ BIN=/usr/local/bin
 POLKIT=/usr/share/polkit-1/actions
 UNIT=/etc/systemd/system/ecomode-charge.service
 SLEEP_HOOK=/usr/lib/systemd/system-sleep/ecomode-charge
+FANWATCH=/etc/systemd/system/ecomode-fanwatch.service
 
 say()  { printf '  %s\n' "$*"; }
 warn() { printf '  ! %s\n' "$*"; }
@@ -46,7 +47,8 @@ uninstall() {
         sudo "$BIN/ecomode-max" watts off >/dev/null 2>&1 || true
     fi
     sudo systemctl disable --now ecomode-charge.service >/dev/null 2>&1 || true
-    sudo rm -f "$UNIT" "$SLEEP_HOOK" "$BIN/ecomode" "$BIN/ecomode-max" \
+    sudo systemctl disable --now ecomode-fanwatch.service >/dev/null 2>&1 || true
+    sudo rm -f "$UNIT" "$SLEEP_HOOK" "$FANWATCH" "$BIN/ecomode" "$BIN/ecomode-max" \
         "$POLKIT/$APPLET_ID.policy" "$POLKIT/$APPLET_ID.max.policy"
     sudo rm -rf /var/lib/ecomode
     sudo systemctl daemon-reload
@@ -121,6 +123,7 @@ say "helpers   $BIN/ecomode, $BIN/ecomode-max"
 # Installed always, enabled only by the Battery care switch.
 sudo install -Dm644 "$SRC/systemd/ecomode-charge.service" "$UNIT"
 sudo install -Dm755 "$SRC/systemd/ecomode-charge.sleep" "$SLEEP_HOOK"
+sudo install -Dm644 "$SRC/systemd/ecomode-fanwatch.service" "$FANWATCH"
 sudo systemctl daemon-reload
 # A running service keeps the old code until it is restarted.
 if systemctl is-active --quiet ecomode-charge.service; then
@@ -128,6 +131,14 @@ if systemctl is-active --quiet ecomode-charge.service; then
 fi
 say "service   $UNIT (off until Battery care is switched on)"
 say "sleep     $SLEEP_HOOK (holds charging while suspended)"
+# Enabled everywhere, but it watches only where hp-wmi itself can stop the
+# fans (Victus-S boards on Linux 7.1 and later); elsewhere it ends at once
+# at every boot, and starts watching by itself after such a kernel update.
+# There it reads the CPU temperature every 5 s, the fans only when hot, and
+# runs them at full speed if they stand still on a hot CPU.
+sudo systemctl enable ecomode-fanwatch.service >/dev/null 2>&1
+sudo systemctl restart ecomode-fanwatch.service
+say "fans      $FANWATCH (only where hp-wmi can stop the fans)"
 
 # ── 4. They must answer ─────────────────────────────────────────────────────
 "$BIN/ecomode" --json status | python3 -c \

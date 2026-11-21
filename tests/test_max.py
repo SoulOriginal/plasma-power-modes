@@ -862,6 +862,87 @@ k.on_guard(95, [0, 0])
 check("a stopped keeper writes nothing", hw.writes == [], hw.writes)
 
 
+# ---------------------------------------------------------------------------
+# 15c. fan watch: the stall guard outside Max (ecomode-fanwatch.service)
+# ---------------------------------------------------------------------------
+print("\n\033[1m15c. fan watch outside Max\033[0m")
+
+
+class FakeStallStore:
+    def __init__(self):
+        self.records = []
+
+    def save_fan_stall(self, rec):
+        self.records.append(dict(rec))
+
+
+def watch(can_auto=False):
+    hw = FakeHw(can_auto=can_auto)
+    store = FakeStallStore()
+    reads = []
+
+    def read_fans(rpms):
+        def r():
+            reads.append(1)
+            return rpms
+        return r
+    return mx.FanWatch(hw, store, FakeClock()), hw, store, reads, read_fans
+
+
+w, hw, store, reads, rf = watch()
+for _ in range(10):
+    w.poll(60, rf([0, 0]), max_running=False)
+check("cool: the fans are not even read (no WMI call per poll)", reads == [], reads)
+for _ in range(mx.FAN_STALL_POLLS):
+    w.poll(90, rf([0, 0]), max_running=True)
+check("while Max runs its own guard watches: nothing written", hw.writes == [], hw.writes)
+for _ in range(mx.FAN_STALL_POLLS - 1):
+    w.poll(90, rf([0, 0]), max_running=False)
+check("hot with 0 rpm, short of 20 s: nothing yet", hw.writes == [], hw.writes)
+w.poll(90, rf([0, 0]), max_running=False)
+check("20 s: full speed", hw.writes == [("pwm", "0")], hw.writes)
+check("...and recorded as being checked", store.records[-1]["state"] == "checking", store.records)
+alive = w.poll(88, rf([4800, 5100]), max_running=False)
+check("the tachometers move: a proven stall, recorded with its temperature",
+      store.records[-1]["state"] == "stalled" and store.records[-1]["temp_c"] == 90, store.records)
+check("...and the watch goes on", alive is True)
+hw.writes.clear()
+for _ in range(mx.FAN_STALL_POLLS):
+    w.poll(80, rf([4800, 5100]), max_running=False)
+check("fans turning when hot: nothing to do", hw.writes == [], hw.writes)
+
+for can_auto in (False, True):
+    w, hw, store, reads, rf = watch(can_auto=can_auto)
+    for _ in range(mx.FAN_STALL_POLLS):
+        w.poll(90, rf([0, 0]), max_running=False)
+    alive = True
+    for _ in range(mx.FAN_PROVE_POLLS):
+        alive = w.poll(90, rf([0, 0]), max_running=False)
+    check(f"can_auto={can_auto}: 0 rpm even at full speed: the kernel cannot read the fans, "
+          "the watch ends for this boot", alive is False
+          and store.records[-1]["state"] == "unreadable", store.records)
+    check("...the fans stay at full speed: 2 is never written (the watch runs only "
+          "where it would stop them)", ("pwm", "2") not in hw.writes, hw.writes)
+    check("...and nothing more is done after that", w.poll(95, rf([0, 0]), False) is False)
+
+w, hw, store, reads, rf = watch()
+for _ in range(mx.FAN_STALL_POLLS):
+    w.poll(90, rf([0, 0]), max_running=False)
+hw.writes.clear()
+for _ in range(mx.FAN_PROVE_POLLS + 1):
+    alive = w.poll(90, rf([0, 0]), max_running=True)
+check("Max starts while the watch checks the tachometers: the watch steps aside, "
+      "no write, no verdict", alive is True and hw.writes == []
+      and store.records[-1]["state"] == "checking", (hw.writes, store.records))
+w.poll(90, rf([0, 0]), max_running=False)
+check("...and after Max it counts from the start again", hw.writes == [], hw.writes)
+
+w, hw, store, reads, rf = watch()
+for temp in (None, 90, None, 90):
+    w.poll(temp, rf(None), max_running=False)
+check("no temperature or no fan reading never counts as a stall", hw.writes == [], hw.writes)
+
+
 def cli_args(**kw):
     base = dict(json=True, fans="auto", settle=0, uid=1000)
     base.update(kw)
@@ -897,6 +978,8 @@ def temp_run():
     eco.MAX_STOP_FLAG = str(run / "max-stop-reason")
     eco.WATTS_FILE = str(run / "watts")
     eco.POWERD_FLAG = str(run / "powerd-started")
+    eco.MAX_STALL_FLAG = str(run / "max-stalled")
+    eco.FAN_STALL_FILE = str(run / "fan-stall.json")
     return run
 
 
@@ -2232,6 +2315,51 @@ eco.find_hp_hwmon = lambda: str(moved)
 check("read_fans finds the hwmon again after it was renumbered", hw_obj.read_fans() == [3000],
       hw_obj.read_fans())
 check("...or without an hp hwmon", mx.SysfsHw(None, "8BAB").read_fans() is None)
+reset()
+
+def run_plain(fn, a):
+    """A command that logs plain text for the journal: (exit code, output)."""
+    old, buf = (sys.stdout, sys.stderr), io.StringIO()
+    sys.stdout = sys.stderr = buf
+    try:
+        return fn(a), buf.getvalue()
+    finally:
+        sys.stdout, sys.stderr = old
+
+
+temp_run()
+os.environ.pop("INVOCATION_ID", None)
+code, _ = run_plain(mx.cmd_fan_watch, cli_args())
+check("fan-watch outside systemd: refused", code == 2, code)
+os.environ["INVOCATION_ID"] = "test"
+eco.find_hp_hwmon = lambda: None
+code, _ = run_plain(mx.cmd_fan_watch, cli_args())
+check("fan-watch without hp fan control: nothing to watch, a clean exit", code == 0, code)
+hw_dir = TMP / "hwmon5"
+hw_dir.mkdir()
+(hw_dir / "pwm1_enable").write_text("2")
+(hw_dir / "fan1_input").write_text("0")
+eco.find_hp_hwmon = lambda: str(hw_dir)
+eco.pkg_temp_c = lambda: 92
+code, out = run_plain(mx.cmd_fan_watch, cli_args())
+check("a driver that does not zero the fan targets (no pwm1, e.g. 8BAB on 6.18): "
+      "not needed, ends at once without a write",
+      code == 0 and "not needed" in out and not pathlib.Path(eco.FAN_STALL_FILE).exists(),
+      (code, out))
+(hw_dir / "pwm1").write_text("0")          # hp-wmi after 6.18 on a Victus-S board
+eco.BOARD_NAME = str(TMP / "board_name")
+pathlib.Path(eco.BOARD_NAME).write_text("8BAB")
+written = []
+real_write = eco.write_path
+eco.write_path = lambda path, value: (written.append((os.path.basename(path), str(value))), real_write(path, value))[1]
+mx.time = type("T", (), {"time": staticmethod(lambda: 1000), "sleep": staticmethod(lambda s: None)})
+code, out = run_plain(mx.cmd_fan_watch, cli_args())
+rec = eco.read_json(eco.FAN_STALL_FILE) or {}
+check("fan-watch loop: full speed, then a tachometer that never moves ends it for the boot",
+      code == 0 and ("pwm1_enable", "0") in written and rec.get("state") == "unreadable",
+      (code, written, rec, out))
+check("...and says so in the journal", "cannot read them" in out, out)
+os.environ.pop("INVOCATION_ID", None)
 reset()
 
 for which, method, nth in (("tick", "tick", 2), ("temp", "on_temp", 1),

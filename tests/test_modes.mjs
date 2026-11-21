@@ -302,6 +302,15 @@ t("boost hints: thresholds per mode, hand-back per board", () => {
     assert.equal(m.boostHint("max", true), "")
     assert.equal(m.boostHint("auto", false), "")
 })
+t("fan watch record: what it found, in the popup", () => {
+    assert.equal(m.fanStallText({}), "")
+    assert.equal(m.fanStallText({ fan_stall: null }), "")
+    assert.match(m.fanStallText({ fan_stall: { state: "checking", temp_c: 90, at: 0 } }), /full speed/)
+    assert.match(m.fanStallText({ fan_stall: { state: "stalled", temp_c: 91, at: 0 } }),
+                 /stopped at 91 °C.*full speed/)
+    assert.match(m.fanStallText({ fan_stall: { state: "unreadable", temp_c: 88, at: 0 } }),
+                 /cannot read the fans/)
+})
 t("level text: Intel names the power limits", () => assert.match(m.levelText("deep", 40, "rapl"), /25 W sustained/))
 t("level text: AMD deep is a clock ceiling, no watts promised", () => {
     const s = m.levelText("deep", 40, "freq")

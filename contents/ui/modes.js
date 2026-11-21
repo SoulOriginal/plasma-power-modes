@@ -327,6 +327,25 @@ function boostHint(fans, autoWritable) {
           "2 minutes while the fans hand back to automatic."
 }
 
+// What the fan watch (ecomode-fanwatch.service) found, from status.fan_stall;
+// "" when it found nothing. It runs the fans at full speed when they read
+// 0 rpm on a hot CPU outside Max, and checks the tachometers at full speed.
+function fanStallText(st) {
+    var r = st && st.fan_stall
+    if (!r) return ""
+    var when = r.at ? " (" + clockText(r.at) + ")" : ""
+    if (r.state === "checking")
+        return "Fans read 0 rpm at " + r.temp_c + " °C" + when +
+               ": set to full speed, checking the tachometers"
+    if (r.state === "stalled")
+        return "Fans had stopped at " + r.temp_c + " °C" + when +
+               "; the fan watch runs them at full speed"
+    if (r.state === "unreadable")
+        return "This kernel cannot read the fans (0 rpm even at full speed" + when +
+               "): the fan watch is off until reboot"
+    return ""
+}
+
 // The hint under the settings' ceiling spin box.
 function ceilingHint(cpuEco) {
     if (cpuEco === "freq")

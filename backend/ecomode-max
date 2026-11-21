@@ -528,6 +528,81 @@ class Keeper:
             "fans_armed_until": armed if armed is not None and armed > now else None})
 
 
+class FanWatch:
+    """The stall guard outside Max, for ecomode-fanwatch.service, which runs
+    it only where driver_zeroes_fans() says the driver can stop the fans.
+    There a board stops them without Max too: every power-profile
+    change restarts a 120 s window with the fan targets at 0 (see
+    driver_zeroes_fans in ecomode). Same rule as Keeper.on_guard - every fan
+    at 0 rpm for FAN_STALL_POLLS with the package at FAN_STALL_C or more,
+    then full speed and FAN_PROVE_POLLS to see the tachometers move - but
+    nothing to end: the fans stay at full speed and the record says so.
+    Silent while Max runs (its keeper guards), and the fans are only read
+    when the package is hot: on hp-wmi every read is a WMI call."""
+
+    def __init__(self, hw, store, clock):
+        self.hw = hw
+        self.store = store
+        self.clock = clock
+        self.stall_polls = 0
+        self.prove_polls = None
+        self.stall_temp = None
+        self.done = False
+
+    def _record(self, state, **extra):
+        self.store.save_fan_stall(dict(state=state, at=int(self.clock.time()),
+                                       temp_c=self.stall_temp, **extra))
+
+    def poll(self, temp_c, read_fans, max_running):
+        """One round. Returns False once the watch has nothing more to do."""
+        if self.done:
+            return False
+        if max_running:
+            # Max's keeper guards its own session; whatever this watch
+            # was counting or checking starts over afterwards.
+            self.stall_polls = 0
+            self.prove_polls = None
+            return True
+        if self.prove_polls is not None:
+            return self._prove(read_fans() or [])
+        if temp_c is None or temp_c < FAN_STALL_C:
+            self.stall_polls = 0
+            return True
+        rpms = read_fans()
+        if not rpms or any(r > 0 for r in rpms):
+            self.stall_polls = 0
+            return True
+        self.stall_polls += 1
+        if self.stall_polls < FAN_STALL_POLLS:
+            return True
+        ok, err = self.hw.write_pwm(FANS_MAX)
+        self.stall_temp = temp_c
+        self.prove_polls = 0
+        self._record("checking", fans="full speed" if ok else f"full speed failed: {err}")
+        print(f"fans at 0 rpm at {temp_c} °C: set to full speed", flush=True)
+        return True
+
+    def _prove(self, rpms):
+        self.prove_polls += 1
+        if any(r > 0 for r in rpms):
+            self.prove_polls = None
+            self.stall_polls = 0
+            self._record("stalled", fans="full speed")
+            print(f"fans had stopped at {self.stall_temp} °C; they turn at full speed now",
+                  flush=True)
+            return True
+        if self.prove_polls < FAN_PROVE_POLLS:
+            return True
+        # 0 rpm at full speed: a kernel that cannot read the fans. Nothing
+        # here can watch them, so the watch ends for this boot, the fans left
+        # at full speed: where it runs, automatic is what stops them.
+        self.done = True
+        self._record("unreadable", fans="full speed")
+        print("the fans read 0 rpm even at full speed: this kernel cannot read them; "
+              "fan watch off until reboot", flush=True)
+        return False
+
+
 class WattMeter:
     """Average package power between consecutive RAPL energy readings.
 
@@ -614,6 +689,9 @@ class FileStore:
         eco.make_state_dir()
         with open(eco.MAX_STALL_FLAG, "w") as fh:
             fh.write(reason)
+
+    def save_fan_stall(self, rec):
+        _write_json(eco.FAN_STALL_FILE, rec)
 
     def stop_reason(self):
         return eco.read_path(eco.MAX_STOP_FLAG)
@@ -1258,13 +1336,36 @@ def cmd_fans(args):
     return 0
 
 
+def cmd_fan_watch(args):
+    """ecomode-fanwatch.service: FanWatch every TEMP_POLL_SECS until it
+    has nothing more to do on this boot."""
+    if not from_systemd():
+        return 2
+    if eco.find_hp_hwmon() is None:
+        print("no hp fan control: nothing to watch", flush=True)
+        return 0
+    # Only where the driver itself can stop the fans; elsewhere the unit
+    # ends here at every boot and nothing stays running. After a kernel
+    # update to such a driver it starts watching without a reinstall.
+    if not eco.driver_zeroes_fans():
+        print("not needed here: this hp-wmi does not set the fan targets to 0", flush=True)
+        return 0
+    watch = FanWatch(SysfsHw.detect(), FileStore(), time)
+    while True:
+        # Looked up every round: a driver reload renumbers hwmon devices.
+        watch.hw = SysfsHw.detect()
+        if not watch.poll(eco.pkg_temp_c(), fan_readings, eco.max_state() is not None):
+            return 0
+        time.sleep(TEMP_POLL_SECS)
+
+
 def from_systemd():
     """run, cleanup and watts-run are started by systemd only; pkexec clears
     the environment, so INVOCATION_ID cannot be carried in through it."""
     if os.environ.get("INVOCATION_ID"):
         return True
-    print("ecomode-max: 'run', 'cleanup' and 'watts-run' are started by "
-          "systemd only", file=sys.stderr)
+    print("ecomode-max: 'run', 'cleanup', 'watts-run' and 'fan-watch' are "
+          "started by systemd only", file=sys.stderr)
     return False
 
 
@@ -1557,6 +1658,9 @@ def build_parser():
                       help="the user whose session the sampler belongs to")
     p_wr.add_argument("--interval", type=int, default=WATTS_DEFAULT_S)
     p_wr.set_defaults(func=cmd_watts_run)
+
+    sub.add_parser("fan-watch", help="internal: the fan stall watch outside Max, "
+                   "started by ecomode-fanwatch.service").set_defaults(func=cmd_fan_watch)
     return parser
 
 

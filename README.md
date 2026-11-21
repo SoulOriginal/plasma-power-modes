@@ -239,6 +239,15 @@ earlier. The same driver would do it on the 16-wf0. So:
   `hp-wmi` reads 0 rpm at any speed on the 16-wf0). Either way Max ends,
   says which, and stays off until the next reboot, the fans at full speed.
   It also ends Max when it cannot read the temperature or the fans for 30 s.
+* Outside Max the same check runs as a small service, `ecomode-fanwatch`,
+  but only where such a driver is loaded: it is enabled by `install.sh` on
+  every machine and, anywhere else (the 16-wf0 on Linux 6.18 among them),
+  ends at boot without staying in memory; after a kernel update to such a
+  driver it starts watching by itself. While it watches it reads the CPU
+  temperature every 5 s and the fans only at 75 °C or more: about 0.01 %
+  of one core and 20 MiB of memory. On a stall it runs the fans at full
+  speed and checks the tachometers; the popup's Laptop card shows what it
+  found (`journalctl -t ecomode-fanwatch` has the details).
 
 ### Battery care
 
@@ -446,6 +455,10 @@ and a minute of CPU load with the watts sampler on, as
 
 ### Unreleased
 
+* **Fan watch outside Max** where `hp-wmi` can stop the fans (Victus-S
+  boards on Linux 7.1 and later): `ecomode-fanwatch.service` runs them at
+  full speed when they read 0 rpm on a hot CPU, and the popup says so.
+  Elsewhere it ends at boot.
 * The fan stall guard proves a stall at full speed before it acts on it,
   so a kernel that reads 0 rpm at any speed is named as such instead of
   being taken for stopped fans.

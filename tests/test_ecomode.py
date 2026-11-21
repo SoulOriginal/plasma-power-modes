@@ -100,6 +100,8 @@ def fake_sysfs(initial):
     eco.MAX_STATE_FILE = str(ROOT / "run" / "max.json")
     eco.MAX_LAST_FILE = str(ROOT / "run" / "max-last.json")
     eco.MAX_STOP_FLAG = str(ROOT / "run" / "max-stop-reason")
+    eco.MAX_STALL_FLAG = str(ROOT / "run" / "max-stalled")
+    eco.FAN_STALL_FILE = str(ROOT / "run" / "fan-stall.json")
     eco.WATTS_FILE = str(ROOT / "run" / "watts")
     (ROOT / "run").mkdir(parents=True, exist_ok=True)
 
@@ -1915,6 +1917,15 @@ cleanup()
 check("Victus-S list has 7.2.9's 8DD6 and master's newer boards",
       {"8DD6", "8E41", "8F1C", "8A3D", "8E35", "8BAB"} <= eco.VICTUS_S_BOARDS
       and "8A17" not in eco.VICTUS_S_BOARDS, sorted(eco.VICTUS_S_BOARDS))
+
+# The fan watch's record reaches the status for the popup.
+fake_sysfs(BASE)
+st = capture(eco.cmd_status, args())
+check("no fan watch record: fan_stall is null", st["fan_stall"] is None, st.get("fan_stall"))
+pathlib.Path(eco.FAN_STALL_FILE).write_text('{"state": "stalled", "temp_c": 91, "at": 5}')
+st = capture(eco.cmd_status, args())
+check("a fan watch record is passed on", st["fan_stall"]["state"] == "stalled", st.get("fan_stall"))
+cleanup()
 
 # The stall latch: a Max that stopped itself for stalled fans stays off until reboot.
 fake_sysfs(BASE)

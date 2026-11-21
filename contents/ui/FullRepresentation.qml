@@ -656,6 +656,14 @@ Item {
                     color: Kirigami.Theme.neutralTextColor
                     text: Modes.fanDriverWarning(st)
                 }
+                PC3.Label {
+                    visible: text !== ""
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    font: Kirigami.Theme.smallFont
+                    color: Kirigami.Theme.negativeTextColor
+                    text: Modes.fanStallText(st)
+                }
                 Stat {
                     label: "Power source"
                     value: st.on_ac === false ? "battery" : st.on_ac === true ? "AC adapter" : "?"
