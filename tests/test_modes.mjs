@@ -268,6 +268,53 @@ t("sleep share below one percent", () => assert.equal(
 t("gpu cap pending", () => assert.equal(m.gpuCapText({ gr: 900, mem: 405, pending: true }),
                                         "≤ 900 MHz, VRAM 405 MHz: applied when the GPU wakes"))
 t("level text: deepest caps the ceiling at 30", () => assert.match(m.levelText("deepest", 40), /ceiling 30 %/))
+t("fans: full speed refused by the board -> Max asks for auto", () => {
+    const st = { fans: { available: true, full_speed_ok: false } }
+    assert.deepEqual(m.commandsFor("normal", "max", { ...o, fans: "max", status: st }),
+                     ["pkexec /usr/local/bin/ecomode-max --json on --fans auto"])
+    assert.deepEqual(m.commandsFor("normal", "max", { ...o, fans: "boost", status: st }),
+                     ["pkexec /usr/local/bin/ecomode-max --json on --fans auto"])
+})
+t("fans: allowed full speed is passed on", () => {
+    const st = { fans: { available: true, full_speed_ok: true } }
+    assert.deepEqual(m.commandsFor("normal", "max", { ...o, fans: "max", status: st }), [MAX_ON])
+})
+t("statusWithMax keeps whether full speed is offered", () => {
+    const s = m.statusWithMax({ fans: { available: true, full_speed_ok: false, full_speed_blocked: "x" } }, { fans: "auto" })
+    assert.equal(s.fans.full_speed_ok, false)
+    assert.equal(s.fans.full_speed_blocked, "x")
+})
+t("fan driver warning: only where the driver zeroes the fan targets", () => {
+    assert.match(m.fanDriverWarning({ fans: { zeroes_fans: true } }), /up to 2 minutes/)
+    assert.equal(m.fanDriverWarning({ fans: { zeroes_fans: false } }), "")
+    assert.equal(m.fanDriverWarning({}), "")
+})
+t("level text: Intel names the power limits", () => assert.match(m.levelText("deep", 40, "rapl"), /25 W sustained/))
+t("level text: AMD deep is a clock ceiling, no watts promised", () => {
+    const s = m.levelText("deep", 40, "freq")
+    assert.match(s, /ceiling 40 % of the boost clock/)
+    assert.doesNotMatch(s, / W /)
+})
+t("level text: AMD deepest caps at 30", () => assert.match(m.levelText("deepest", 40, "freq"), /ceiling 30 % of the boost clock/))
+t("level text: AMD gentle leaves the CPU, still lets the dGPU sleep", () => {
+    const s = m.levelText("gentle", 40, "freq")
+    assert.match(s, /no power limit/)
+    assert.match(s, /dGPU/)
+    assert.doesNotMatch(s, /changes nothing/)
+})
+t("level labels: Intel and AMD", () => {
+    assert.match(m.levelLabel("deep", "rapl"), /cap bursts, frequency and the GPU/)
+    assert.match(m.levelLabel("deep", "freq"), /cap the clock and the GPU/)
+    assert.match(m.levelLabel("gentle", "freq"), /^Gentle/)
+    assert.match(m.levelLabel("deepest", "freq"), /^Deepest/)
+})
+t("fan hold: a driver that repeats full speed is named, no false promise", () => {
+    const s = m.fanHoldText({ fans: { pwm_enable: "0", full_speed_ok: false, full_speed_blocked: "x" } }, 0)
+    assert.match(s, /until a reboot/)
+    assert.doesNotMatch(s, /2 min/)
+})
+t("ceiling hint: AMD names the boost clock", () => assert.match(m.ceilingHint("freq"), /boost clock/))
+t("ceiling hint: Intel keeps the P-state wording", () => assert.match(m.ceilingHint("rapl"), /turbo P-state/))
 
 t("charge on", () => assert.equal(m.chargeCommand("/usr/local/bin/ecomode", true, 70),
     "pkexec /usr/local/bin/ecomode --json charge on --stop 70"))
@@ -302,6 +349,25 @@ t("charge: log off with the limit off", () => assert.equal(m.chargeCommand("/h",
     "pkexec /h --json charge off --log off"))
 t("charge: log not given is kept", () => assert.equal(m.chargeCommand("/h", true, 70),
     "pkexec /h --json charge on --stop 70"))
+t("wifi on", () => assert.equal(m.wifiCommand("/h", true), "pkexec /h --json wifi on"))
+t("wifi off", () => assert.equal(m.wifiCommand("/h", false), "pkexec /h --json wifi off"))
+t("wifi: anything but true is off",
+  () => assert.equal(m.wifiCommand("/h", "on; reboot"), "pkexec /h --json wifi off"))
+const W = (...ps) => ({ iw: true, interfaces: ps.map((p, i) => ({ name: "wl" + i, power_save: p })) })
+t("wifi state: mixed counts as on, so one press turns all off",
+  () => assert.equal(m.wifiPowerSaveOn(W(false, true)), true))
+t("wifi state: off, unknown, no Wi-Fi", () => assert.deepEqual(
+    [m.wifiPowerSaveOn(W(false)), m.wifiPowerSaveOn(W(null)), m.wifiPowerSaveOn(null),
+     m.wifiPowerSaveOn(undefined)], [false, false, false, false]))
+t("wifi hints", () => assert.deepEqual(
+    [m.wifiHint(null), m.wifiHint(undefined),
+     m.wifiHint({ iw: false, interfaces: [{ name: "w", power_save: null }] }),
+     m.wifiHint(W(null)), m.wifiHint(W(true)), m.wifiHint(W(false)), m.wifiHint(W(null, false))],
+    ["No Wi-Fi card found", "No Wi-Fi card found", "Needs the iw tool (package iw)",
+     "State unknown: iw could not read it",
+     "On: the card sleeps between packets, so the first request after a pause can wait 100 ms or more",
+     "Off: no wake-up delay, about 1 W more on battery. Back on after a reboot",
+     "Off: no wake-up delay, about 1 W more on battery. Back on after a reboot"]))
 t("history command: 24 h, or 7 days, nothing else",
   () => assert.deepEqual([m.chargeHistoryCommand("/h", 168), m.chargeHistoryCommand("/h", "1; rm")],
                          ["/h --json charge-history --hours 168", "/h --json charge-history --hours 24"]))

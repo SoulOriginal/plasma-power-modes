@@ -128,6 +128,10 @@ PlasmoidItem {
             try {
                 status = JSON.parse(out)
                 statusError = ""
+                // Kept for the settings page, which has no status of its own.
+                const cpuEco = status.cpu_eco || ""
+                if (Plasmoid.configuration.cpuEco !== cpuEco)
+                    Plasmoid.configuration.cpuEco = cpuEco
             } catch (e) {
                 statusError = "bad JSON from helper"
             }
@@ -207,6 +211,12 @@ PlasmoidItem {
         if (busy) return
         const bat = status.battery || {}
         runSequence([Modes.chargeCommand(helper, !!bat.limit, bat.limit_stop || 80, on)])
+    }
+
+    // Wi-Fi power save, by hand; the kernel turns it back on at boot.
+    function setWifiPowerSave(on) {
+        if (busy) return
+        runSequence([Modes.wifiCommand(helper, on)])
     }
 
     // The chart's history: read only while the popup is open and the log is

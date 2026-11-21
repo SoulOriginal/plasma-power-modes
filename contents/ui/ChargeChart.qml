@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Battery care chart: the charge over the last day or week, coloured by what
-// the battery was doing, with the stop and resume levels, sleep shaded, and a
-// marker where the service stopped or resumed charging. Hover for a reading.
+// the battery was doing, over the band Battery care keeps it in, with sleep
+// shaded. Hover for a reading.
 import QtQuick
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
@@ -18,8 +18,30 @@ ColumnLayout {
 
     readonly property var series: history
         ? Modes.chargeSeries(history.points, history.now, history.hours) : null
+    // The span of the series on screen. `hours` is the button just picked,
+    // which leads the history by one round trip; ticks and labels follow
+    // the data, not the button.
+    readonly property int span: history && history.hours ? history.hours : hours
     readonly property bool empty: !series || series.steps.length === 0
     property real hoverT: -1             // seconds; -1 = not hovering
+
+    // Time ticks: every 6 hours over a day, every midnight over a week.
+    readonly property var ticks: {
+        const s = series
+        if (!s) return []
+        const out = []
+        const d = new Date(s.from * 1000)
+        d.setMinutes(0, 0, 0)
+        if (span > 24) d.setHours(0)
+        let t = d.getTime() / 1000
+        while (t < s.from) t += 3600
+        while (t <= s.to) {
+            const h = new Date(t * 1000).getHours()
+            if (span > 24 ? h === 0 : h % 6 === 0) out.push(t)
+            t += 3600                    // hour by hour: DST-safe
+        }
+        return out
+    }
 
     // Theme colours, so the chart follows the Plasma colour scheme. Checked
     // against Breeze light and dark for colour-blind separation; the orange
@@ -45,8 +67,8 @@ ColumnLayout {
                 if (chart.empty) return "History"
                 const pts = chart.history.points
                 if (chart.hoverT >= 0)
-                    return Modes.chargeHoverText(Modes.chargeAt(pts, chart.hoverT), chart.hours)
-                return "Now: " + Modes.chargeHoverText(pts[pts.length - 1], chart.hours)
+                    return Modes.chargeHoverText(Modes.chargeAt(pts, chart.hoverT), chart.span)
+                return "Now: " + Modes.chargeHoverText(pts[pts.length - 1], chart.span)
                     .split(" · ").slice(1, 3).join(" · ")
             }
         }
@@ -70,11 +92,11 @@ ColumnLayout {
     Item {
         id: plotBox
         Layout.fillWidth: true
-        Layout.preferredHeight: Kirigami.Units.gridUnit * 5
+        Layout.preferredHeight: Kirigami.Units.gridUnit * 6.5
         readonly property real padL: Kirigami.Units.gridUnit * 1.6
-        readonly property real padR: Kirigami.Units.gridUnit * 2
-        readonly property real padT: 4
-        readonly property real padB: 4
+        readonly property real padR: 4
+        readonly property real padT: 6
+        readonly property real padB: 2
         readonly property real x0: padL
         readonly property real x1: width - padR
         readonly property real y0: padT
@@ -100,21 +122,6 @@ ColumnLayout {
                 opacity: 0.55
             }
         }
-        // The two levels Battery care works between, labelled on the right.
-        Repeater {
-            model: chart.history && !chart.empty
-                ? [{ v: chart.history.stop, o: 0.8 }, { v: chart.history.resume, o: 0.5 }] : []
-            delegate: PC3.Label {
-                required property var modelData
-                x: plotBox.x1 + 4
-                y: plotBox.yOf(modelData.v) - height / 2
-                    + (modelData.v === chart.history.resume ? height * 0.45 : -height * 0.45)
-                text: modelData.v + " %"
-                font: Kirigami.Theme.smallFont
-                opacity: modelData.o
-            }
-        }
-
         Canvas {
             id: canvas
             anchors.fill: parent
@@ -130,39 +137,60 @@ ColumnLayout {
                 }
                 const alpha = function(c, a) { return Qt.rgba(c.r, c.g, c.b, a) }
 
-                // Gridlines: hairline, recessive.
+                // Gridlines: hairline, recessive; vertical ones on the time ticks.
                 ctx.lineWidth = 1
-                ctx.strokeStyle = alpha(chart.ink, 0.12)
+                ctx.strokeStyle = alpha(chart.ink, 0.10)
                 for (const v of [0, 50, 100])
                     line(P.x0, Math.round(P.yOf(v)) + 0.5, P.x1, Math.round(P.yOf(v)) + 0.5)
+                ctx.strokeStyle = alpha(chart.ink, 0.06)
+                for (const t of chart.ticks)
+                    line(Math.round(P.xOf(t)) + 0.5, P.y0, Math.round(P.xOf(t)) + 0.5, P.y1)
 
-                // Asleep: a light wash with a 45° hatch.
-                for (const b of s.sleeps) {
-                    const xa = P.xOf(b.t0), xb = P.xOf(b.t1)
-                    ctx.fillStyle = alpha(chart.ink, 0.06)
+                // Asleep: a quiet wash, full height. Sleeps closer than 2 px
+                // are one block, or a wake loop's hundreds of short sleeps
+                // stack their washes into a white bar.
+                ctx.fillStyle = alpha(chart.ink, 0.07)
+                const gap = 2 * (s.to - s.from) / Math.max(1, P.x1 - P.x0)
+                const blocks = []
+                for (const b of s.sleeps.slice().sort(function(a, b) { return a.t0 - b.t0 })) {
+                    const last = blocks[blocks.length - 1]
+                    if (last && b.t0 - last.t1 <= gap) last.t1 = Math.max(last.t1, b.t1)
+                    else blocks.push({ t0: b.t0, t1: b.t1 })
+                }
+                for (const b of blocks) {
+                    const xa = Math.round(P.xOf(b.t0)), xb = Math.round(P.xOf(b.t1))
                     ctx.fillRect(xa, P.y0, Math.max(1, xb - xa), P.y1 - P.y0)
-                    ctx.save()
-                    ctx.beginPath(); ctx.rect(xa, P.y0, Math.max(1, xb - xa), P.y1 - P.y0); ctx.clip()
-                    ctx.strokeStyle = alpha(chart.ink, 0.14)
-                    const hgt = P.y1 - P.y0
-                    for (let x = xa - hgt; x < xb; x += 6) line(x, P.y1, x + hgt, P.y0)
-                    ctx.restore()
                 }
 
-                // Stop and resume levels.
+                // The band Battery care keeps the charge in.
                 if (chart.history) {
-                    ctx.strokeStyle = alpha(chart.ink, 0.35)
-                    const ys = Math.round(P.yOf(chart.history.stop)) + 0.5
-                    line(P.x0, ys, P.x1, ys)
-                    ctx.strokeStyle = alpha(chart.ink, 0.2)
-                    const yr = Math.round(P.yOf(chart.history.resume)) + 0.5
-                    line(P.x0, yr, P.x1, yr)
+                    const yt = Math.round(P.yOf(chart.history.stop))
+                    const yb = Math.round(P.yOf(chart.history.resume))
+                    ctx.fillStyle = alpha(chart.colors.held, 0.14)
+                    ctx.fillRect(P.x0, yt, P.x1 - P.x0, Math.max(2, yb - yt))
+                }
+
+                // Under the line: each step fades from its state's colour to
+                // nothing at 0 %, so drops on battery read as valleys.
+                const fills = {}
+                for (const k in chart.colors) {
+                    const g = ctx.createLinearGradient(0, P.y0, 0, P.y1)
+                    g.addColorStop(0, alpha(chart.colors[k], 0.30))
+                    g.addColorStop(1, alpha(chart.colors[k], 0.0))
+                    fills[k] = g
+                }
+                for (const st of s.steps) {
+                    // No minimum width: overlapping slivers would stack up.
+                    const xa = P.xOf(st.t0), xb = P.xOf(st.t1)
+                    const y = P.yOf(st.cap)
+                    ctx.fillStyle = fills[st.state]
+                    ctx.fillRect(xa, y, xb - xa, P.y1 - y)
                 }
 
                 // The charge: 2 px steps, each in its state's colour; a change
                 // of level is drawn in the colour of what follows it.
                 ctx.lineWidth = 2
-                ctx.lineCap = "round"
+                ctx.lineCap = "butt"
                 ctx.lineJoin = "round"
                 for (let i = 0; i < s.steps.length; i++) {
                     const st = s.steps[i], prev = s.steps[i - 1]
@@ -174,17 +202,6 @@ ColumnLayout {
                     ctx.lineTo(P.xOf(st.t0), y)
                     ctx.lineTo(Math.max(P.xOf(st.t0) + 0.5, P.xOf(st.t1)), y)
                     ctx.stroke()
-                }
-
-                // Where the service stopped or resumed charging: 8 px dots
-                // with a 2 px ring in the surface colour.
-                for (const mk of s.marks) {
-                    const x = P.xOf(mk.t), y = P.yOf(mk.cap)
-                    ctx.beginPath(); ctx.arc(x, y, 6, 0, 2 * Math.PI)
-                    ctx.fillStyle = chart.surface; ctx.fill()
-                    ctx.beginPath(); ctx.arc(x, y, 4, 0, 2 * Math.PI)
-                    ctx.fillStyle = chart.colors[mk.event === "stop" ? "held" : "charging"]
-                    ctx.fill()
                 }
 
                 // Hover: a crosshair and the reading's dot.
@@ -240,31 +257,29 @@ ColumnLayout {
         Layout.preferredHeight: tickProbe.implicitHeight
         visible: !chart.empty
         PC3.Label { id: tickProbe; visible: false; text: "00:00"; font: Kirigami.Theme.smallFont }
+        // Over a day, times under their gridlines; over a week, each day's
+        // name in the middle of its day.
         Repeater {
             model: {
                 const s = chart.series
                 if (!s) return []
-                // Every 6 hours over a day, every midnight over a week.
-                const ticks = []
-                const d = new Date(s.from * 1000)
-                d.setMinutes(0, 0, 0)
-                if (chart.hours > 24) d.setHours(0)
-                let t = d.getTime() / 1000
-                while (t < s.from) t += 3600
-                while (t <= s.to) {
-                    const h = new Date(t * 1000).getHours()
-                    if (chart.hours > 24 ? h === 0 : h % 6 === 0) ticks.push(t)
-                    t += 3600            // hour by hour: DST-safe
+                if (chart.span <= 24) return chart.ticks.map(function(t) { return { at: t, t: t } })
+                const edges = [s.from].concat(chart.ticks, [s.to])
+                const out = []
+                for (let i = 0; i + 1 < edges.length; i++) {
+                    // A day cut to under half its width at either end gets no name.
+                    if (edges[i + 1] - edges[i] < 12 * 3600) continue
+                    out.push({ at: (edges[i] + edges[i + 1]) / 2, t: edges[i] + 3600 })
                 }
-                return ticks
+                return out
             }
             delegate: PC3.Label {
-                required property real modelData
-                readonly property real cx: plotBox.xOf(modelData)
+                required property var modelData
+                readonly property real cx: plotBox.xOf(modelData.at)
                 x: Math.max(0, Math.min(parent.width - width, cx - width / 2))
-                text: chart.hours > 24
-                    ? ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][new Date(modelData * 1000).getDay()]
-                    : Modes.clockText(modelData)
+                text: chart.span > 24
+                    ? ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][new Date(modelData.t * 1000).getDay()]
+                    : Modes.clockText(modelData.t)
                 font: Kirigami.Theme.smallFont
                 opacity: 0.55
             }
@@ -280,7 +295,8 @@ ColumnLayout {
             model: [{ k: "charging", text: "charging" },
                     { k: "held", text: "on AC, not charging" },
                     { k: "battery", text: "on battery" },
-                    { k: "asleep", text: "asleep" }]
+                    { k: "asleep", text: "asleep" },
+                    { k: "band", text: chart.history ? "" + chart.history.resume + "–" + chart.history.stop + " %" : "" }]
             delegate: Row {
                 required property var modelData
                 spacing: 4
@@ -288,11 +304,11 @@ ColumnLayout {
                 Rectangle {
                     anchors.verticalCenter: parent.verticalCenter
                     width: 12
-                    height: modelData.k === "asleep" ? 8 : 2
+                    height: modelData.k === "asleep" || modelData.k === "band" ? 8 : 2
                     radius: 1
-                    color: modelData.k === "asleep"
-                        ? Qt.rgba(chart.ink.r, chart.ink.g, chart.ink.b, 0.15)
-                        : chart.colors[modelData.k]
+                    color: modelData.k === "asleep" ? Qt.rgba(chart.ink.r, chart.ink.g, chart.ink.b, 0.12)
+                         : modelData.k === "band" ? Qt.rgba(chart.colors.held.r, chart.colors.held.g, chart.colors.held.b, 0.25)
+                         : chart.colors[modelData.k]
                 }
                 PC3.Label { text: modelData.text; font: Kirigami.Theme.smallFont; opacity: 0.8 }
             }
@@ -304,7 +320,6 @@ ColumnLayout {
         wrapMode: Text.WordWrap
         font: Kirigami.Theme.smallFont
         opacity: 0.5
-        text: "Dots: charging stopped or resumed. Every decision, with its reason: "
-              + "journalctl -t ecomode-charge"
+        text: "Every decision, with its reason: journalctl -t ecomode-charge"
     }
 }

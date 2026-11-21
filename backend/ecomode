@@ -76,6 +76,9 @@ MAX_STOP_FLAG = os.path.join(STATE_DIR, "max-stop-reason")
 WATTS_FILE = os.path.join(STATE_DIR, "watts")
 # Present while Max has started nvidia-powerd (Dynamic Boost) and owes a stop.
 POWERD_FLAG = os.path.join(STATE_DIR, "powerd-started")
+# Written by Max's fan stall guard when it ended Max: no Max until a reboot
+# clears /run (max_support).
+MAX_STALL_FLAG = os.path.join(STATE_DIR, "max-stalled")
 
 # Boards Max runs on.
 #  8BAB  OMEN 16-wf0: the EC drops the user-selected thermal profile 120 s
@@ -87,6 +90,11 @@ POWERD_FLAG = os.path.join(STATE_DIR, "powerd-started")
 #        reading 115 W. Max cannot change that. It keeps the profile, the
 #        fans and Dynamic Boost where they were put, and the keep-alive is
 #        at worst redundant.
+# Not 8E35 (OMEN 16-ap0xxx, Ryzen 9 8940HX): it has the same 120 s timer
+# (82 W in performance, 56 W from 120 s on), but measured on Linux 7.2 the
+# fans stood at 0 rpm for the whole keep-alive, up to 98 °C: hp-wmi sends
+# 0x2E {0,0} ("automatic") when it loads, and every 0x10 of the keep-alive
+# holds that, as on 8BAB.
 SUPPORTED_BOARDS = {"8BAB", "8A17"}
 # hp-wmi handles the fans in two families, and pwm1_enable=2 ("automatic")
 # means different things in them. These are the boards of the driver's
@@ -97,15 +105,21 @@ SUPPORTED_BOARDS = {"8BAB", "8A17"}
 # itself re-sends "max fans" every 90 s until that write, so fans left at 0
 # stay at full speed until the next boot. ecomode-max writes 2 on those
 # boards and never on these.
-VICTUS_S_BOARDS = {"8902", "8A44", "8A4D", "8BAB", "8B2F", "8BBE", "8BC2",
-                   "8BCA", "8BCD", "8BD4", "8BD5", "8C76", "8C77", "8C78",
-                   "8C99", "8C9C", "8D26", "8D41", "8D87", "8E35"}
+# hp_wmi_feature_boards in hp-wmi master as of 2026-11 (7.2.9 has 21 of them).
+# A board missing here is one hp-wmi may treat as Victus-S anyway: whatever
+# decides on "automatic" also checks driver_zeroes_fans(), which needs no list.
+VICTUS_S_BOARDS = {"8902", "8A3D", "8A44", "8A4D", "8B2F", "8BA9", "8BAA", "8BAB",
+                   "8BB3", "8BBE", "8BC2", "8BCA", "8BCD", "8BD4", "8BD5", "8C76",
+                   "8C77", "8C78", "8C99", "8C9C", "8D26", "8D3F", "8D40", "8D41",
+                   "8D42", "8D87", "8D88", "8DD0", "8DD6", "8DE1", "8E35", "8E41",
+                   "8F1C"}
 BOARD_NAME = "/sys/class/dmi/id/board_name"
 PLATFORM_PROFILE = "/sys/firmware/acpi/platform_profile"
 PROFILE_CLASS_GLOB = "/sys/class/platform-profile/platform-profile-*"
 HWMON_GLOB = "/sys/class/hwmon/hwmon*"
 POWER_SUPPLY_GLOB = "/sys/class/power_supply/*"
 THERMAL_GLOB = "/sys/class/thermal/thermal_zone*"
+NET_GLOB = "/sys/class/net/*"
 
 
 # ---------------------------------------------------------------------------
@@ -172,6 +186,30 @@ KNOBS = [
                 "P-state - not of base clock. Base clock is 2200/5200 = 42%, "
                 "so any value at or below 42 already subsumes disabling Turbo "
                 "Boost. Deep uses the configured ceiling, deepest at most "
+                f"{DEEPEST_MAX_PCT}%.",
+        "risk": "low",
+        "ppd_owned": False,
+    },
+    {
+        # The same ceiling where there is no intel_pstate (amd-pstate on a
+        # Ryzen): cpufreq's scaling_max_freq, a share of the boost clock.
+        # Measured on a Ryzen 9 8940HX under an all-thread load, against
+        # 56 W sustained: 70 % 52 W, 60 % 44 W, 50 % 37 W, 40 % 28 W,
+        # 30 % 26 W. There is no PL1 to write on AMD, so Gentle has no CPU
+        # lever here.
+        "id": "max_freq",
+        "label": "CPU ceiling",
+        "kind": "glob",
+        "path": "/sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq",
+        "eco": {"deep": "{max_khz}", "deepest": "{deepest_khz}"},
+        "instead_of": "max_pct",
+        "scale": 1000,
+        "digits": 0,
+        "unit": " MHz",
+        "compare": "ceiling",
+        "desc": "Caps the CPU clock as a percent of the highest boost "
+                "clock, on CPUs without intel_pstate. Deep uses the "
+                "configured ceiling, deepest at most "
                 f"{DEEPEST_MAX_PCT}%.",
         "risk": "low",
         "ppd_owned": False,
@@ -316,8 +354,33 @@ def eco_value(knob, max_pct, level=None):
         if level is None or level not in eco:
             return None
         eco = eco[level]
+    deepest_pct = min(max_pct, DEEPEST_MAX_PCT)
+    if "_khz}" in str(eco):
+        ref = cpu_ref_khz(knob)
+        if ref is None:
+            return None
+        pct = deepest_pct if eco == "{deepest_khz}" else max_pct
+        return str(ref * pct // 100)
     return (str(eco).replace("{max_pct}", str(max_pct))
-            .replace("{deepest_pct}", str(min(max_pct, DEEPEST_MAX_PCT))))
+            .replace("{deepest_pct}", str(deepest_pct)))
+
+
+def cpu_ref_khz(knob):
+    """The highest clock the CPUs under a cpufreq knob reach, in kHz.
+    amd_pstate_max_freq first: with boost off the kernel lowers
+    cpuinfo_max_freq to the base clock, and a ceiling taken from that
+    would move with the boost switch."""
+    best = None
+    for path in expand(knob):
+        d = os.path.dirname(path)
+        for name in ("amd_pstate_max_freq", "cpuinfo_max_freq"):
+            try:
+                khz = int(read_path(os.path.join(d, name)))
+            except (TypeError, ValueError):
+                continue
+            best = khz if best is None else max(best, khz)
+            break
+    return best
 
 
 def humanize(knob, value):
@@ -329,14 +392,35 @@ def humanize(knob, value):
     scale = knob.get("scale")
     if scale:
         try:
+            if knob.get("digits") == 0:
+                return f"{round(int(value) / scale)}{knob.get('unit', '')}"
             return f"{int(value) / scale:g}{knob.get('unit', '')}"
         except (TypeError, ValueError):
             return str(value)
     return str(value) + knob.get("unit", "")
 
 
+def knob_by_id(knob_id):
+    return next(k for k in KNOBS if k["id"] == knob_id)
+
+
 def available(knob):
+    """The knob's files exist, and the knob it stands in for (instead_of)
+    does not: scaling_max_freq exists on Intel too, next to max_perf_pct."""
+    other = knob.get("instead_of")
+    if other and available(knob_by_id(other)):
+        return False
     return bool(expand(knob))
+
+
+def cpu_eco():
+    """What Eco moves on this CPU: "rapl" (power limits), "freq" (only a
+    clock ceiling, as on AMD), or None."""
+    if available(knob_by_id("rapl_pl1")):
+        return "rapl"
+    if available(knob_by_id("max_freq")):
+        return "freq"
+    return None
 
 
 def in_level(knob, level):
@@ -480,10 +564,39 @@ def fans_controllable():
     return d is not None and os.path.exists(f"{d}/pwm1_enable")
 
 
+# hp-wmi after 6.18 holds full speed by itself: while pwm1_enable is 0 it
+# sends "max fans" again every 90 s, until 2 is written (keep_alive_dwork).
+# The same driver shows pwm1, a manual speed, on Victus-S boards; 6.18 does
+# not. There 2 is then the only way back, and on these boards 2 stops the
+# fans (VICTUS_S_BOARDS): full speed would have no safe way out.
+FULL_SPEED_REPEATED = ("this kernel's hp-wmi sends full speed again every 90 s "
+                       "until automatic is written, and automatic stops the "
+                       "fans on this board")
+
+
+def driver_zeroes_fans(d=None):
+    """Whether hp-wmi here is the post-6.18 one on a Victus-S board: it shows
+    pwm1 there and nowhere else (hp_wmi_hwmon_is_visible), so no board list
+    is needed. That driver writes the fan targets 0x2E {0,0} as "automatic"
+    when it loads and on pwm1_enable=2; the EC takes 0 as 0 rpm while its
+    manual-fan countdown runs (EC 0x63, 120 s), and every 0x10 - every
+    platform_profile write - restarts it. OmenMon (a Windows tool for these
+    laptops) resets with {0xFF,0xFF}. Measured on 8E35 (Linux 7.2): 0 rpm through a
+    whole Max run, 100 °C."""
+    d = d or find_hp_hwmon()
+    return d is not None and os.path.exists(f"{d}/pwm1")
+
+
+def full_speed_blocked(d=None):
+    """Why full fan speed must not be asked for here, or None."""
+    return FULL_SPEED_REPEATED if driver_zeroes_fans(d) else None
+
+
 def fan_info():
     d = find_hp_hwmon()
     if d is None:
-        return {"available": False, "rpm": [], "pwm_enable": None, "auto_writable": False}
+        return {"available": False, "rpm": [], "pwm_enable": None, "auto_writable": False,
+                "full_speed_ok": False, "full_speed_blocked": None}
     rpm = []
     for path in sorted(globmod.glob(f"{d}/fan*_input")):
         try:
@@ -491,11 +604,18 @@ def fan_info():
         except (TypeError, ValueError):
             pass
     available = os.path.exists(f"{d}/pwm1_enable")
+    board = read_path(BOARD_NAME)
     return {"available": available, "rpm": rpm,
             "pwm_enable": read_path(f"{d}/pwm1_enable"),
             # Whether pwm1_enable=2 may be written to put the fans back to
             # the firmware's curve (see VICTUS_S_BOARDS).
-            "auto_writable": available and read_path(BOARD_NAME) not in VICTUS_S_BOARDS}
+            # A board that cannot be read counts as Victus-S, as in ecomode-max.
+            "auto_writable": (available and board is not None and board not in VICTUS_S_BOARDS
+                              and not driver_zeroes_fans(d)),
+            # Every power-profile change can stop the fans here (driver_zeroes_fans).
+            "zeroes_fans": driver_zeroes_fans(d),
+            "full_speed_ok": available and full_speed_blocked(d) is None,
+            "full_speed_blocked": full_speed_blocked(d)}
 
 
 def on_ac():
@@ -1098,10 +1218,29 @@ class ChargeWatch:
 
 
 def pkg_temp_c():
+    """The CPU package temperature: Intel's x86_pkg_temp zone, or on AMD
+    k10temp's Tdie where it has one (Tctl carries an offset on some Ryzen and
+    Threadripper parts), else its temp1 (Tctl)."""
     for d in sorted(globmod.glob(THERMAL_GLOB)):
         if read_path(f"{d}/type") == "x86_pkg_temp":
             try:
                 return int(read_path(f"{d}/temp")) // 1000
+            except (TypeError, ValueError):
+                return None
+    for d in sorted(globmod.glob(HWMON_GLOB)):
+        if read_path(f"{d}/name") == "coretemp":
+            for p in sorted(globmod.glob(f"{d}/temp*_label")):
+                if read_path(p) == "Package id 0":
+                    try:
+                        return int(read_path(p[:-len("_label")] + "_input")) // 1000
+                    except (TypeError, ValueError):
+                        return None
+        if read_path(f"{d}/name") == "k10temp":
+            inputs = [p[:-len("_label")] + "_input"
+                      for p in sorted(globmod.glob(f"{d}/temp*_label"))
+                      if read_path(p) == "Tdie"] + [f"{d}/temp1_input"]
+            try:
+                return int(read_path(inputs[0])) // 1000
             except (TypeError, ValueError):
                 return None
     return None
@@ -1110,10 +1249,18 @@ def pkg_temp_c():
 def max_support():
     """(supported, reason). Cheap sysfs checks only; whether
     power-profiles-daemon is up needs D-Bus and is checked in ecomode-max."""
+    stalled = read_path(MAX_STALL_FLAG)
+    if stalled is not None:
+        return False, f"Max stopped itself ({stalled}); off until reboot"
     board = read_path(BOARD_NAME)
     if board not in SUPPORTED_BOARDS:
         return False, (f"board {board or '?'} is not a known HP OMEN "
                        "with the 120 s EC timeout")
+    if driver_zeroes_fans():
+        # The keep-alive is a 0x10 every 30 s: it would hold them there.
+        return False, ("this kernel's hp-wmi sets the fan targets to 0 as "
+                       "\"automatic\", and on this board the keep-alive would "
+                       "hold the fans at 0 rpm")
     for d in sorted(globmod.glob(PROFILE_CLASS_GLOB)):
         if read_path(f"{d}/name") != "hp-wmi":
             continue
@@ -1196,6 +1343,49 @@ def run(argv, timeout=10):
     except (OSError, subprocess.SubprocessError) as exc:
         return None, "", str(exc)
     return res.returncode, res.stdout, res.stderr
+
+
+# ── Wi-Fi power save ─────────────────────────────────────────────────────────
+# The kernel turns 802.11 power save on for every new interface when built
+# with CONFIG_CFG80211_DEFAULT_PS, and NetworkManager leaves it alone unless
+# wifi.powersave is set. While on, the card sleeps between packets and the
+# first one after a pause waits for it to wake. A change made here lives in
+# the interface: it survives reconnects and suspend, not a reboot.
+
+def wifi_interfaces():
+    return sorted(os.path.basename(d) for d in globmod.glob(NET_GLOB)
+                  if os.path.isdir(os.path.join(d, "wireless")))
+
+
+def parse_power_save(text):
+    """`iw dev X get power_save` output as True/False, None if unreadable."""
+    if not text.startswith("Power save:"):
+        return None
+    return {"on": True, "off": False}.get(text.split(":", 1)[1].strip())
+
+
+def find_iw():
+    """iw's path: Debian and openSUSE keep it in /usr/sbin, outside a user's PATH.
+    Absolute entries only: this runs as root, and an empty or relative entry
+    would be the current directory."""
+    dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(d)]
+    return shutil.which("iw", path=os.pathsep.join(dirs + ["/usr/sbin", "/sbin"]))
+
+
+def wifi_info():
+    """None without a Wi-Fi interface. Reading needs no root."""
+    names = wifi_interfaces()
+    if not names:
+        return None
+    iw = find_iw()
+    interfaces = []
+    for name in names:
+        state = None
+        if iw:
+            code, out, _ = run([iw, "dev", name, "get", "power_save"], timeout=5)
+            state = parse_power_save(out) if code == 0 else None
+        interfaces.append({"name": name, "power_save": state})
+    return {"iw": iw is not None, "interfaces": interfaces}
 
 
 def nvsmi(*argv, timeout=10):
@@ -1664,6 +1854,28 @@ def conf_log(args):
 
 
 @locked
+def cmd_wifi(args):
+    """Wi-Fi power save on or off on every Wi-Fi interface, by hand."""
+    names = wifi_interfaces()
+    iw = find_iw()
+    reason = None
+    if not names:
+        reason = "no Wi-Fi interface found"
+    elif iw is None:
+        reason = "iw is not installed (package iw)"
+    else:
+        failed = []
+        for name in names:
+            code, _, err = run([iw, "dev", name, "set", "power_save", args.action], timeout=5)
+            if code != 0:
+                failed.append(f"{name}: {err.strip() or code}")
+        if failed:
+            reason = "iw could not set power save: " + "; ".join(failed)
+    emit({"ok": reason is None, "reason": reason, "wifi": wifi_info()}, args)
+    return 0 if reason is None else 1
+
+
+@locked
 def cmd_charge(args):
     """Charge limit on or off. On: the stop level is saved, the service is
     enabled, and the window applies at once. Off: back to normal charging."""
@@ -2000,7 +2212,7 @@ def cmd_status(args):
             "current_human": humanize(knob, current),
             "eco_target": target,
             "eco_target_human": humanize(knob, target) if target else None,
-            "at_eco": (target is not None and current == target),
+            "at_eco": at_target(knob, target),
             "managed": knob["ppd_owned"],
             "in_level": applies,
             "risk": knob["risk"],
@@ -2016,6 +2228,7 @@ def cmd_status(args):
         "ppd_profile": ppd_profile(),
         "cpu_avg_mhz": cpu_avg_mhz(),
         "cpu": cpu_info(),
+        "cpu_eco": cpu_eco(),
         "dgpu": dgpu_info(deep=args.deep),
         "gpu_caps_target": GPU_CAPS.get(level),
         # Recorded at apply time by the privileged path; readable here
@@ -2037,6 +2250,7 @@ def cmd_status(args):
         "on_ac": on_ac(),
         "battery": battery_info(),
         "board": read_path(BOARD_NAME),
+        "wifi": wifi_info(),
     })
     emit(result, args)
     return 0
@@ -2088,10 +2302,12 @@ def cmd_on(args):
         if not actionable(knob, level):
             continue
         target = eco_value(knob, max_pct, level)
+        if target is None:
+            continue    # e.g. a clock ceiling with no maximum clock to read
         paths = expand(knob)
 
         # Record prior value per concrete path BEFORE touching anything.
-        saved[knob["id"]] = {p: read_path(p) for p in paths}
+        saved[knob["id"]] = {p: prior_value(knob, p) for p in paths}
 
         errors = []
         for p in paths:
@@ -2130,6 +2346,75 @@ def cmd_on(args):
     return 0 if (not failed and verdict["pass"]) else 1
 
 
+def _cpufreq_int(path, name):
+    try:
+        return int(read_path(os.path.join(os.path.dirname(path), name)))
+    except (TypeError, ValueError):
+        return None
+
+
+def is_ceiling(knob):
+    return knob.get("compare") == "ceiling"
+
+
+# A clock ceiling (scaling_max_freq) is kept by cpufreq as a request: what
+# it reads is that request capped at the CPU's maximum right now. With boost
+# off (power-profiles-daemon does it in power-saver) that maximum is the base
+# clock, so the ceiling reads lower than written, and the written value comes
+# back with boost. Neither is someone else's change.
+
+def prior_value(knob, path):
+    """What `off` puts back at `path`. A ceiling at the CPU's current maximum
+    is no ceiling: with boost off that maximum is the base clock, and writing
+    it back would hold the CPU there once boost returns. It is recorded as
+    the highest clock instead, which the kernel caps as it needs to."""
+    value = read_path(path)
+    if is_ceiling(knob):
+        top = _cpufreq_int(path, "cpuinfo_max_freq")
+        try:
+            if top is not None and int(value) >= top:
+                return str(max(top, _cpufreq_int(path, "amd_pstate_max_freq") or 0))
+        except (TypeError, ValueError):
+            pass
+    return value
+
+
+def holds_eco(knob, state, path, target, current):
+    """Whether `path` still holds what Eco put there. A ceiling counts while
+    it is no higher than Eco's (see above)."""
+    if is_ceiling(knob):
+        try:
+            return int(current) <= int(target)
+        except (TypeError, ValueError):
+            return False
+    return current == ours(state, path, target)
+
+
+def at_target(knob, target):
+    """Whether every path of the knob holds Eco's value now."""
+    if target is None:
+        return False
+    if is_ceiling(knob):
+        paths = expand(knob)
+        return bool(paths) and all(holds_eco(knob, {}, p, target, read_path(p))
+                                   for p in paths)
+    return read_knob(knob) == target
+
+
+def took_back(knob, path, prior, now):
+    """verify_restore for one path: the old value, or for a ceiling the
+    CPU's current maximum when the old value was at or above it."""
+    if now == prior:
+        return True
+    if is_ceiling(knob):
+        top = _cpufreq_int(path, "cpuinfo_max_freq")
+        try:
+            return top is not None and int(now) == top and int(prior) >= top
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
 def ours(state, path, target):
     """The value Eco left at `path`: what the kernel read back after the
     write, or - for a state written before that was recorded - the target."""
@@ -2154,7 +2439,7 @@ def drifted(state):
         target = eco_value(knob, max_pct, level)
         for path in expand(knob):
             current = read_path(path)
-            if current is not None and current != ours(state, path, target):
+            if current is not None and not holds_eco(knob, state, path, target, current):
                 out.append((knob, path, current, target))
     return out
 
@@ -2168,7 +2453,7 @@ def reapply(state, args):
     max_pct = state.get("max_pct", DEFAULT_MAX_PCT)
     repaired, failed = [], []
     for knob, path, current, target in drifted(state):
-        state.setdefault("knobs", {}).setdefault(knob["id"], {})[path] = current
+        state.setdefault("knobs", {}).setdefault(knob["id"], {})[path] = prior_value(knob, path)
         ok, err = write_path(path, target)
         if ok:
             state.setdefault("written", {})[path] = read_path(path)
@@ -2214,7 +2499,7 @@ def restore_all(state):
                 continue  # was unreadable before; leave it alone
             current = read_path(path)
             if (target is not None and current is not None
-                    and current != ours(state, path, target)):
+                    and not holds_eco(knob, state, path, target, current)):
                 kept.append(path)
                 continue
             ok, err = write_path(path, prior)
@@ -2273,6 +2558,13 @@ def compare_knob(knob, target, current):
             return "fail", ("firmware rewrote it back to " +
                             humanize(knob, again))
         return "pass", None
+
+    if mode == "ceiling":
+        # Lower than written is the kernel's cap, not a refusal (see
+        # holds_eco); higher would be.
+        if at_target(knob, target):
+            return "pass", None
+        return "fail", "reads back " + humanize(knob, current)
 
     if mode == "advisory":
         # Value stuck, but the effect it permits is not guaranteed.
@@ -2338,7 +2630,7 @@ def verify_restore(state, kept=()):
             if prior is None or path in kept:
                 continue
             now = read_path(path)
-            if now != prior:
+            if not took_back(knob, path, prior, now):
                 mismatched.append({"path": path, "want": prior, "got": now})
         checks.append({
             "id": knob["id"], "label": knob["label"],
@@ -2501,6 +2793,13 @@ def render(data):
                 lines.append(f"        Eco clock cap {caps.get('gr')} MHz"
                              + (f", VRAM {caps['mem']} MHz" if caps.get("mem") else "")
                              + f": {state}")
+        w = data.get("wifi")
+        if w:
+            states = {True: "on", False: "off", None: "unknown"}
+            lines.append("")
+            lines.append("  Wi-Fi power save: " + ", ".join(
+                f"{i['name']} {states[i['power_save']]}" for i in w["interfaces"])
+                + ("" if w["iw"] else "  (iw not installed)"))
     else:
         lines.append(json.dumps(data, indent=2))
     return "\n".join(lines)
@@ -2578,6 +2877,10 @@ def main():
                            "(journalctl -t ecomode-charge) and a 7-day history "
                            "for the chart; kept as saved when not given")
 
+    p_wf = sub.add_parser("wifi", help="Wi-Fi power save on or off (needs root)")
+    p_wf.add_argument("action", choices=["on", "off"])
+    p_wf.set_defaults(func=cmd_wifi)
+
     p_sp = sub.add_parser("set-profile", help="set the KDE power profile (no root)")
     p_sp.add_argument("profile", choices=["power-saver", "balanced", "performance"])
     p_sp.set_defaults(func=cmd_set_profile)
@@ -2604,7 +2907,8 @@ def main():
         args.level = DEFAULT_LEVEL
         args.deep = False
 
-    if args.cmd in ("on", "off", "gpu-guard", "charge", "charge-run") and os.geteuid() != 0:
+    if args.cmd in ("on", "off", "gpu-guard", "charge", "charge-run", "wifi") \
+            and os.geteuid() != 0:
         print(f"ecomode: '{args.cmd}' needs root (run via pkexec)", file=sys.stderr)
         return 2
 

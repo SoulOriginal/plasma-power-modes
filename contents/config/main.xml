@@ -54,6 +54,10 @@
       <label>With followProfile: a mode picked in the widget also sets the KDE power profile (two-way)</label>
       <default>false</default>
     </entry>
+    <entry name="cpuEco" type="String">
+      <label>Internal: what Eco moves on this CPU (status cpu_eco), for the settings page's texts</label>
+      <default></default>
+    </entry>
     <entry name="gpuBoost" type="Bool">
       <label>Run NVIDIA Dynamic Boost (nvidia-powerd) while Max is on</label>
       <default>true</default>

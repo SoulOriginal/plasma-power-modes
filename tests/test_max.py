@@ -71,6 +71,7 @@ class FakeHw:
         self.all_writes = []      # the same, but never cleared by a scenario
         self.fail = set()         # {"profile", "pwm"}: make those writes fail
         self.ec_max = None        # what the EC says about full speed; None = no reading
+        self.rpms = None          # fan tachometers, [rpm, ...]; None = no reading
 
     def _log(self, entry):
         self.writes.append(entry)
@@ -106,6 +107,9 @@ class FakeHw:
     def read_temp(self):
         return self.temp
 
+    def read_fans(self):
+        return self.rpms
+
 
 class FakePpd:
     """Models power-profiles-daemon: a hold switches the profile to the held
@@ -140,6 +144,10 @@ class FakeStore:
         self.state = None
         self.last = None
         self.reason = None
+        self.stalled = None
+
+    def save_stalled(self, reason):
+        self.stalled = reason
 
     def save(self, state):
         self.state = dict(state)
@@ -720,6 +728,78 @@ never_auto(hw)
 # CLI harness
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# 15b. fan stall guard: fans at 0 rpm on a hot package end Max
+# ---------------------------------------------------------------------------
+print("\n\033[1m15b. fan stall guard\033[0m")
+for fans, can_auto in (("auto", False), ("max", False), ("boost", False), ("auto", True)):
+    k, hw, ppd, store, clock = make(fans=fans, can_auto=can_auto)
+    k.start(1)
+    hw.writes.clear()
+    for _ in range(mx.FAN_STALL_POLLS - 1):
+        k.on_guard(92, [0, 0])
+    check(f"{fans}, can_auto={can_auto}: {mx.FAN_STALL_POLLS - 1} stalled polls are not enough", k.running)
+    k.on_guard(93, [0, 0])
+    check(f"{fans}, can_auto={can_auto}: {mx.FAN_STALL_POLLS} in a row end Max", not k.running)
+    check("...and latch it off until reboot", "93 °C" in (store.stalled or ""), store.stalled)
+    check("...with the fans at full speed and never handed back to 2",
+          ("pwm", "0") in hw.writes and ("pwm", "2") not in hw.writes, hw.writes)
+    check("...and the reason says what happened",
+          "fans stopped at 93" in (store.last or {}).get("reason", ""), store.last)
+
+check("the guard waits 20 s: a fan spinning up is not a stall",
+      mx.FAN_STALL_POLLS * mx.TEMP_POLL_SECS == 20)
+for temp, stops in ((74, False), (75, True)):
+    k, hw, ppd, store, clock = make(fans="auto")
+    k.start(1)
+    for _ in range(mx.FAN_STALL_POLLS):
+        k.on_guard(temp, [0, 0])
+    check(f"{temp} °C with every fan at 0 rpm: {'stall' if stops else 'the EC may idle the fans'}",
+          k.running is not stops)
+    k.stop("off")
+k, hw, ppd, store, clock = make(fans="auto")
+k.start(1)
+for _ in range(mx.FAN_STALL_POLLS - 1):
+    k.on_guard(92, [0, 0])
+k.on_guard(92, [2100, 1900])
+for _ in range(mx.FAN_STALL_POLLS - 1):
+    k.on_guard(92, [0, 0])
+check("a spinning reading in between starts the count over", k.running)
+k.stop("off")
+
+k, hw, ppd, store, clock = make(fans="boost")
+k.start(1)
+for _ in range(mx.FAN_STALL_POLLS - 1):
+    k.on_guard(90, [0, 0])
+poll(k, hw, 90)                      # boost asks for full speed now
+for _ in range(mx.FAN_STALL_POLLS - 1):
+    k.on_guard(90, [0, 0])
+check("boost's own full-speed write starts the count over (spin-up)", k.running)
+k.stop("off")
+
+k, hw, ppd, store, clock = make(fans="auto")
+k.start(1)
+for i in range(mx.FAN_BLIND_POLLS - 1):
+    k.on_guard(None if i % 2 else 60, None if i % 2 == 0 else [2000])
+check("blind polls short of the limit: Max goes on", k.running)
+k.on_guard(None, [2000])
+check(f"{mx.FAN_BLIND_POLLS} polls without a temperature or fan reading end Max",
+      not k.running and "no reading" in store.last.get("reason", ""), store.last)
+check("...without a latch: nothing was seen stalling", store.stalled is None, store.stalled)
+k, hw, ppd, store, clock = make(fans="auto")
+k.start(1)
+for temp, rpms in ((60, [0, 0]), (92, [0, 2400]), (None, [0, 0]), (92, None), (92, [])):
+    for _ in range(mx.FAN_STALL_POLLS):
+        k.on_guard(temp, rpms)
+    k.on_guard(60, [2000])           # a full reading in between: blind count starts over
+    check(f"no action at {temp} °C with fans {rpms}", k.running, (temp, rpms))
+k.stop("off")
+hw.writes.clear()
+k.on_guard(95, [0, 0])
+k.on_guard(95, [0, 0])
+check("a stopped keeper writes nothing", hw.writes == [], hw.writes)
+
+
 def cli_args(**kw):
     base = dict(json=True, fans="auto", settle=0, uid=1000)
     base.update(kw)
@@ -783,7 +863,7 @@ ORIG = {
     "battery_draw_w": eco.battery_draw_w, "pkg_temp_c": eco.pkg_temp_c,
     "write_path": eco.write_path, "_gio": mx._gio,
     "_signal_add": mx._signal_add, "time": mx.time, "Keeper": mx.Keeper,
-    "uid_state_native": mx.uid_state_native,
+    "uid_state_native": mx.uid_state_native, "fan_readings": mx.fan_readings,
     "PLATFORM_PROFILE": eco.PLATFORM_PROFILE, "on_ac": eco.on_ac,
     "BOARD_NAME": eco.BOARD_NAME,
 }
@@ -804,6 +884,10 @@ def stub_env(fail_on=None):
     eco.max_support = lambda: (True, None)
     eco.fans_controllable = lambda: True
     eco.pkg_temp_c = lambda: 60
+    mx.fan_readings = lambda: [2100, 1900]     # what the guard needs to start
+    # Never the real fans: a Max running on this machine would leak its
+    # pwm1_enable into the scenarios. fake_hwmon() gives one where needed.
+    eco.find_hp_hwmon = lambda: None
     # The board the CLI sees: 8BAB, a Victus-S one, as the scenarios were
     # written; a scenario for another board rewrites the file.
     fake_board("8BAB")
@@ -819,7 +903,7 @@ def fake_board(name):
 def reset():
     for name in ("sh", "invoking_uid", "ppd_available", "user_manager_active",
                  "unit_active", "wait_for_state", "_gio", "_signal_add", "time",
-                 "Keeper", "uid_state_native"):
+                 "Keeper", "uid_state_native", "fan_readings"):
         setattr(mx, name, ORIG[name])
     for name in ("max_support", "fans_controllable", "max_state", "find_hp_hwmon",
                  "pkg_temp_c", "write_path", "PLATFORM_PROFILE", "on_ac", "BOARD_NAME"):
@@ -922,17 +1006,15 @@ temp_run()
 rec = stub_env()
 eco.pkg_temp_c = lambda: None
 code, res = capture(mx.cmd_on, cli_args(fans="boost"))
-check("boost without a package temperature is refused",
-      code == 1 and res["reason"] == "no CPU package temperature sensor"
-      and started(rec) == [], (res, rec.calls))
+check("boost without a package temperature is refused (the fan guard needs it too)",
+      code == 1 and "temperature" in res["reason"] and started(rec) == [], (res, rec.calls))
 reset()
 
 temp_run()
 rec = stub_env()
 eco.fans_controllable = lambda: False
-eco.pkg_temp_c = lambda: None
 code, res = capture(mx.cmd_on, cli_args(fans="auto"))
-check("auto needs neither", code == 0 and len(started(rec)) > 0, (res, rec.calls))
+check("auto needs no fan control (it writes none)", code == 0 and len(started(rec)) > 0, (res, rec.calls))
 reset()
 
 temp_run()
@@ -948,6 +1030,70 @@ mx.ppd_available = lambda: False
 code, res = capture(mx.cmd_on, cli_args())
 check("no power-profiles-daemon is refused",
       code == 1 and "power-profiles-daemon" in res["reason"], res)
+reset()
+
+# hp-wmi after 6.18 repeats full speed every 90 s until pwm1_enable=2, and
+# shows pwm1 next to pwm1_enable on Victus-S boards; there 2 stops the fans.
+def hp_hwmon(pwm):
+    hw_dir = TMP / "hwmon6"
+    hw_dir.mkdir()
+    (hw_dir / "pwm1_enable").write_text(pwm)
+    eco.find_hp_hwmon = lambda: str(hw_dir)
+    return hw_dir / "pwm1_enable"
+
+
+for fans in ("auto", "max", "boost"):
+    temp_run()
+    rec = stub_env()
+    pwm_file = hp_hwmon("2")
+    (pwm_file.parent / "pwm1").write_text("0")
+    code, res = capture(mx.cmd_on, cli_args(fans=fans))
+    check(f"driver that zeroes the fan targets: Max with fans {fans} refused, nothing started",
+          code == 1 and "0 rpm" in res["reason"] and started(rec) == [], (res, rec.calls))
+    reset()
+
+for what, temp, rpms in (("no temperature", None, [2000, 2100]), ("no fan reading", 60, None)):
+    temp_run()
+    rec = stub_env()
+    eco.pkg_temp_c = lambda temp=temp: temp
+    mx.fan_readings = lambda rpms=rpms: rpms
+    code, res = capture(mx.cmd_on, cli_args(fans="auto"))
+    check(f"{what}: refused, the fan guard would be blind",
+          code == 1 and "guard" in res["reason"] and started(rec) == [], (res, rec.calls))
+    reset()
+
+temp_run()
+rec = stub_env()
+eco.pkg_temp_c = lambda: 90
+mx.fan_readings = lambda: [0, 0]
+code, res = capture(mx.cmd_on, cli_args(fans="auto"))
+check("hot with every fan at 0 rpm already: refused",
+      code == 1 and "0 rpm" in res["reason"] and started(rec) == [], (res, rec.calls))
+reset()
+
+temp_run()
+rec = stub_env()
+pwm_file = hp_hwmon("2")
+(pwm_file.parent / "pwm1").write_text("0")
+code, res = capture(mx.cmd_fans, cli_args(mode="max"))
+check("...and `fans max` by hand is refused, nothing written",
+      code == 1 and "every 90 s" in res["reason"] and pwm_file.read_text() == "2", res)
+reset()
+
+temp_run()
+rec = stub_env()
+fake_board("8A17")
+pwm_file = hp_hwmon("2")
+code, res = capture(mx.cmd_on, cli_args(fans="max"))
+check("not Victus-S: fans max still allowed", code == 0 and started(rec), (res, rec.calls))
+reset()
+
+temp_run()
+rec = stub_env()
+pwm_file = hp_hwmon("2")
+code, res = capture(mx.cmd_on, cli_args(fans="max"))
+check("Victus-S on a driver without the repeat (6.18): fans max allowed",
+      code == 0 and started(rec), (res, rec.calls))
 reset()
 
 # ---------------------------------------------------------------------------
@@ -1977,6 +2123,38 @@ def fire(which, fired):
             fired["ret"] = like_glib(signals[0])
     return drive
 
+
+seen = {}
+code, bus, glib, err = run_loop(lambda bus, glib, signals: seen.update(glib.timeouts), fans="auto")
+check("auto fans: the temperature poll runs too (stall guard)", mx.TEMP_POLL_SECS in seen, seen)
+reset()
+
+temp_run()
+hw_dir = TMP / "hwmon9"
+hw_dir.mkdir()
+(hw_dir / "pwm1_enable").write_text("2")
+(hw_dir / "fan1_input").write_text("2100")
+(hw_dir / "fan2_input").write_text("0")
+eco.find_hp_hwmon = lambda: str(hw_dir)
+check("SysfsHw.read_fans reads every tachometer",
+      mx.SysfsHw(str(hw_dir), "8BAB").read_fans() == [2100, 0],
+      mx.SysfsHw(str(hw_dir), "8BAB").read_fans())
+for f in ("fan1_input", "fan2_input"):
+    (hw_dir / f).unlink()
+check("...and None without any", mx.SysfsHw(str(hw_dir), "8BAB").read_fans() is None)
+(hw_dir / "pwm1").write_text("0")
+check("8A17 with pwm1 (a zeroing driver): automatic may not be written",
+      mx.SysfsHw(str(hw_dir), "8A17").can_auto is False)
+moved = TMP / "hwmon12"
+moved.mkdir()
+(moved / "pwm1_enable").write_text("2")
+(moved / "fan1_input").write_text("3000")
+hw_obj = mx.SysfsHw(str(hw_dir), "8BAB")
+eco.find_hp_hwmon = lambda: str(moved)
+check("read_fans finds the hwmon again after it was renumbered", hw_obj.read_fans() == [3000],
+      hw_obj.read_fans())
+check("...or without an hp hwmon", mx.SysfsHw(None, "8BAB").read_fans() is None)
+reset()
 
 for which, method, nth in (("tick", "tick", 2), ("temp", "on_temp", 1),
                            ("released", "on_released", 1), ("sleep", "on_resume", 1),

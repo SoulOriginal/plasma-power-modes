@@ -47,6 +47,7 @@ import argparse
 import contextlib
 import fcntl
 import functools
+import glob
 import importlib.machinery
 import importlib.util
 import json
@@ -94,6 +95,11 @@ HOLD_APP_ID = "io.github.souloriginal.powermodes"
 #    left only through silence: no hold and no profile write for
 #    FAN_RELEASE_SECS, until the EC's 120 s timer runs out and it takes the
 #    fans back to its own curve.
+#    That needs a driver that leaves full speed alone once set. hp-wmi after
+#    6.18 does not: it re-sends full speed every 90 s until 2 is written, so
+#    silence no longer hands anything back. With such a driver (it shows
+#    pwm1 on these boards) "max" and "boost" are refused (full_speed_blocked
+#    in ecomode); Max with automatic fans never writes pwm1_enable at all.
 #  * Every other OMEN (8A17 among them): 2 is 0x27 {0} alone, the plain "max
 #    fans off", and the driver itself re-sends "max fans" every 90 s until
 #    that write. The EC never times out of it, so fans left at 0 stay at
@@ -109,7 +115,23 @@ FAN_RELEASE_SECS = 125     # Victus-S: the EC drops user fan state 120 s after t
 BOOST_ON_C = 85            # boost: full speed at or above this package temperature
 BOOST_OFF_C = 65           # ...and hands back once it stays at or below this
 BOOST_COOL_SECS = 180      # ...for this long
-TEMP_POLL_SECS = 5         # boost only: how often the temperature is checked
+TEMP_POLL_SECS = 5         # how often the temperature is checked (boost, stall guard)
+# The stall guard: every fan reading 0 rpm while the package is at
+# FAN_STALL_C or more, FAN_STALL_POLLS polls in a row, ends Max with the fans
+# at full speed. Nothing in Max asks for 0 rpm, but the firmware can do it
+# under the keep-alive: 8E35 on Linux 7.2 held 0 rpm up to 100 °C (see
+# driver_zeroes_fans in ecomode). Below FAN_STALL_C a stopped fan is the
+# EC's own idle choice.
+# Four polls (20 s): a fan spinning up after our own write is not a stall,
+# and the count starts over after each (Keeper._write_pwm). Measured on 8E35
+# with the fans held at 0: 74 °C at 30 s, 81 °C at 45 s, 93 °C at 75 s,
+# 100 °C at 105 s - and nothing in its firmware steps in before the CPU's
+# own 100 °C limit. From 75 °C the guard acts by about 90 °C; the EC's own
+# curve never stops the fans that hot (its table starts at 1900 rpm).
+# A guard that cannot read for FAN_BLIND_POLLS in a row ends Max too.
+FAN_STALL_C = 75
+FAN_STALL_POLLS = 4
+FAN_BLIND_POLLS = 6
 
 POWERD = "nvidia-powerd.service"
 GPU_SCAN_SECS = 30      # sampler: how often it looks who holds the dGPU
@@ -128,7 +150,8 @@ class Keeper:
            write_pwm(v) -> (ok, err) with FANS_MAX or FANS_AUTO,
            fans_at_max() -> True|False|None (what the EC says),
            can_auto: whether FANS_AUTO may be written on this board (see
-           FANS_AUTO), on_ac() -> True|False|None, read_temp() -> °C|None
+           FANS_AUTO), on_ac() -> True|False|None, read_temp() -> °C|None,
+           read_fans() -> [rpm, ...]|None
     ppd    hold(profile, reason, app_id) -> cookie, release(cookie)
     store  save(state), clear(), save_last(entry), stop_reason() -> str|None
     clock  time() -> float
@@ -164,6 +187,9 @@ class Keeper:
         # One extra wait per session at most, for full speed found still on.
         self.resettled = False
         self.cool_since = None      # boost: since when it has been cool
+        self.stall_polls = 0        # stall guard: hot polls with every fan at 0 rpm
+        self.blind_polls = 0        # ...and polls it could not read
+        self.fans_guarded = False   # the guard ran the fans up: nothing hands them back
 
     def now(self):
         return int(self.clock.time())
@@ -255,7 +281,7 @@ class Keeper:
             return None
         if self.hw.fans_at_max() is not True:
             return None
-        ok, err = self.hw.write_pwm(FANS_AUTO)
+        ok, err = self._write_pwm(FANS_AUTO)
         return None if ok else f"pwm1_enable: {err}"
 
     def _keep_alive(self):
@@ -294,7 +320,7 @@ class Keeper:
             if not ok:
                 errors.append(f"platform_profile: {err}")
         if self.fans_hot:
-            ok, err = self.hw.write_pwm(FANS_MAX)
+            ok, err = self._write_pwm(FANS_MAX)
             if not ok:
                 errors.append(f"pwm1_enable: {err}")
         else:
@@ -357,7 +383,7 @@ class Keeper:
             if temp_c >= BOOST_ON_C and not self._logged_out():
                 self.fans_hot = True
                 self.cool_since = None
-                ok, err = self.hw.write_pwm(FANS_MAX)
+                ok, err = self._write_pwm(FANS_MAX)
                 self._reached_ec()
                 if not ok:
                     self.state.update(last_tick_ok=False,
@@ -371,6 +397,42 @@ class Keeper:
             self.cool_since = self.now()
         if self.now() - self.cool_since >= BOOST_COOL_SECS:
             self._hand_back()
+
+    def on_guard(self, temp_c, rpms):
+        """The stall guard, every TEMP_POLL_SECS whatever the fan mode (see
+        FAN_STALL_C). Ends Max rather than carrying on with full speed: the
+        keep-alive is what let the firmware hold the fans, and a board that
+        does this once has not earned Max."""
+        if not self.running:
+            return
+        if temp_c is None or not rpms:
+            self.stall_polls = 0
+            self.blind_polls += 1
+            if self.blind_polls >= FAN_BLIND_POLLS:
+                self.stop("fan guard had no reading of the temperature or the fans")
+            return
+        self.blind_polls = 0
+        if not (temp_c >= FAN_STALL_C and all(r == 0 for r in rpms)):
+            self.stall_polls = 0
+            return
+        self.stall_polls += 1
+        if self.stall_polls < FAN_STALL_POLLS:
+            return
+        ok, err = self.hw.write_pwm(FANS_MAX)
+        self.fans_guarded = True
+        self.fans_hot = True
+        self._reached_ec()
+        reason = f"fans stopped at {temp_c} °C under Max"
+        # Off until reboot: the widget's Follow would otherwise start it again.
+        self.store.save_stalled(reason)
+        self.stop(reason + "; " + ("they run at full speed now" if ok
+                                   else f"full speed failed: {err}"))
+
+    def _write_pwm(self, value):
+        """Every fan write of the keeper's own: the stall guard starts its
+        count over, the fans need a moment to follow."""
+        self.stall_polls = 0
+        return self.hw.write_pwm(value)
 
     def _hand_back(self):
         """Boost has cooled down: the fans go back to the firmware's curve.
@@ -417,7 +479,7 @@ class Keeper:
         if not self.running:
             return
         self.running = False
-        if self.can_auto:
+        if self.can_auto and not self.fans_guarded:
             self.fans_hot = False
             self._fans_back()             # nothing can end Max twice; errors go unreported
         self._release()
@@ -513,6 +575,11 @@ class FileStore:
     def save_last(self, entry):
         _write_json(eco.MAX_LAST_FILE, entry)
 
+    def save_stalled(self, reason):
+        eco.make_state_dir()
+        with open(eco.MAX_STALL_FLAG, "w") as fh:
+            fh.write(reason)
+
     def stop_reason(self):
         return eco.read_path(eco.MAX_STOP_FLAG)
 
@@ -524,7 +591,8 @@ class SysfsHw:
         # that cannot be read is treated as Victus-S: a write that merely
         # fails to hand the fans back costs less than one that stops them.
         self.can_auto = (self.pwm_path is not None and board is not None
-                         and board not in VICTUS_S_BOARDS)
+                         and board not in VICTUS_S_BOARDS
+                         and not eco.driver_zeroes_fans(hwmon_dir))
 
     @classmethod
     def detect(cls):
@@ -558,6 +626,27 @@ class SysfsHw:
 
     def read_temp(self):
         return eco.pkg_temp_c()
+
+    def read_fans(self):
+        """The hp hwmon's tachometers, None without any. Looked up on every
+        call: a driver reload renumbers hwmon devices."""
+        if not self.pwm_path:
+            return None
+        return fan_readings()
+
+
+def fan_readings():
+    """The hp hwmon's tachometers in rpm, None without any."""
+    d = eco.find_hp_hwmon()
+    if d is None:
+        return None
+    rpms = []
+    for path in sorted(glob.glob(os.path.join(d, "fan*_input"))):
+        try:
+            rpms.append(int(eco.read_path(path)))
+        except (TypeError, ValueError):
+            pass
+    return rpms or None
 
 
 def fans_to_auto(hw):
@@ -1020,8 +1109,18 @@ def cmd_on(args):
         return fail(args, why)
     if args.fans in ("max", "boost") and not eco.fans_controllable():
         return fail(args, "no hp fan control (hwmon 'hp' with pwm1_enable)")
-    if args.fans == "boost" and eco.pkg_temp_c() is None:
-        return fail(args, "no CPU package temperature sensor")
+    # Also checked by max_support; repeated here so that no path into the
+    # keep-alive depends on one check alone: on such a driver its 0x10 holds
+    # the fans at 0 rpm, whatever the fan mode (see driver_zeroes_fans).
+    if eco.driver_zeroes_fans():
+        return fail(args, "this kernel's hp-wmi sets the fan targets to 0 as "
+                          "\"automatic\"; the keep-alive would hold the fans at 0 rpm")
+    # The fan stall guard (Keeper.on_guard) must be able to see.
+    temp, rpms = eco.pkg_temp_c(), fan_readings()
+    if temp is None or not rpms:
+        return fail(args, "no CPU temperature or fan reading for the fan guard")
+    if temp >= FAN_STALL_C and all(r == 0 for r in rpms):
+        return fail(args, f"the fans read 0 rpm at {temp} °C already")
     if not ppd_available():
         return fail(args, "power-profiles-daemon is not running")
     if not user_manager_active(uid):
@@ -1113,6 +1212,8 @@ def cmd_fans(args):
     hw = SysfsHw.detect()
     if hw.pwm_path is None:
         return fail(args, "no hp fan control (hwmon 'hp' with pwm1_enable)")
+    if args.mode == "max" and eco.full_speed_blocked():
+        return fail(args, f"fans max: {eco.full_speed_blocked()}")
     ok, err = hw.write_pwm(FANS_AUTO if args.mode == "auto" else FANS_MAX)
     if not ok:
         return fail(args, f"pwm1_enable: {err}")
@@ -1171,7 +1272,9 @@ class KeeperLoop:
 
     def on_temp_tick(self):
         try:
-            self.keeper.on_temp(self.hw.read_temp())
+            temp = self.hw.read_temp()
+            self.keeper.on_temp(temp)
+            self.keeper.on_guard(temp, self.hw.read_fans())
             return self._carry_on()
         except Exception as exc:
             return self._fail(exc)
@@ -1235,9 +1338,9 @@ def cmd_run(args):
     if not keeper.start(os.getpid()):
         return 1
     GLib.timeout_add_seconds(KEEPALIVE_SECS, glue.on_tick)
-    if args.fans == "boost":
-        # Only boost looks at the temperature; auto and max add no wake-ups.
-        GLib.timeout_add_seconds(TEMP_POLL_SECS, glue.on_temp_tick)
+    # Every fan mode: boost decides from it, and the stall guard watches the
+    # fans (FAN_STALL_C).
+    GLib.timeout_add_seconds(TEMP_POLL_SECS, glue.on_temp_tick)
     loop.run()
     return 1 if glue.failed else 0
 

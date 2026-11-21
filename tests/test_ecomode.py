@@ -127,7 +127,7 @@ class Runs:
 RUNS = Runs()
 eco.run = RUNS
 # nvsmi() looks for the binary first; the fake answers either way.
-eco.shutil = type("S", (), {"which": staticmethod(lambda name: "/usr/bin/" + name)})
+eco.shutil = type("S", (), {"which": staticmethod(lambda name, path=None: "/usr/bin/" + name)})
 
 
 def cleanup():
@@ -525,6 +525,32 @@ check("8A17 (OMEN 17-ck1xxx) with hp-wmi performance is supported",
       st.get("max_unsupported_reason"))
 check("8A17: automatic fans can be written",
       st["fans"]["auto_writable"] is True, st["fans"])
+cleanup()
+# Victus-S on hp-wmi after 6.18 (pwm1 shown): the driver writes the fan
+# targets 0 as "automatic", and each keep-alive 0x10 holds them for 120 s.
+fake_sysfs(BASE)
+sysroot = fake_max_env(board="8BAB")
+(sysroot / "hwmon" / "hwmon6" / "pwm1").write_text("0")
+st = capture(eco.cmd_status, args())
+check("8BAB on a driver that zeroes the fan targets: no Max, and it says why",
+      st["max_supported"] is False and "0 rpm" in (st["max_unsupported_reason"] or ""),
+      st.get("max_unsupported_reason"))
+cleanup()
+fake_sysfs(BASE)
+fake_max_env(board="8A17")
+(ROOT / "sys2" / "hwmon" / "hwmon6" / "pwm1").write_text("0")
+st = capture(eco.cmd_status, args())
+check("...pwm1 on any board counts (hp-wmi shows it on Victus-S only): no Max",
+      st["max_supported"] is False, st.get("max_unsupported_reason"))
+check("...and automatic is not promised there either", st["fans"]["auto_writable"] is False
+      and st["fans"]["zeroes_fans"] is True, st["fans"])
+cleanup()
+fake_sysfs(BASE)
+fake_max_env(board="8E35")
+st = capture(eco.cmd_status, args())
+check("8E35 (OMEN 16-ap0xxx): no Max - its fans stop under the keep-alive",
+      st["max_supported"] is False and "8E35" in st["max_unsupported_reason"],
+      st.get("max_unsupported_reason"))
 cleanup()
 fake_sysfs(BASE)
 fake_max_env(board="8A17", hwmon=False)
@@ -1579,6 +1605,372 @@ no_bat.mkdir()
 check("no battery at all: status says None", eco.battery_info() is None)
 check("... and a round does nothing", eco.charge_round()[0] is None)
 eco.write_path = real_write_path
+cleanup()
+
+# ── Wi-Fi power save: the popup's manual switch ─────────────────────────────
+print("\n\033[1m22c. Wi-Fi power save\033[0m")
+fake_sysfs({})
+NET = ROOT / "net"
+for name, wireless in (("wlo1", True), ("wlp2", True), ("eth0", False), ("docker0", False)):
+    (NET / name).mkdir(parents=True)
+    if wireless:
+        (NET / name / "wireless").mkdir()
+eco.NET_GLOB = str(NET / "*")
+real_shutil = eco.shutil
+no_iw = type("S", (), {"which": staticmethod(
+    lambda name, path=None: None if name == "iw" else "/usr/bin/" + name)})
+IW = "/usr/bin/iw"
+
+
+def wifi_cmd(action):
+    """cmd_wifi with its JSON reply captured: (exit code, reply)."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = eco.cmd_wifi(argparse.Namespace(action=action, json=True))
+    return code, json.loads(out.getvalue())
+
+
+check("only wireless interfaces", eco.wifi_interfaces() == ["wlo1", "wlp2"], eco.wifi_interfaces())
+check("parse on / off / anything else",
+      [eco.parse_power_save(t) for t in ("Power save: on\n", "Power save: off\n", "nonsense")]
+      == [True, False, None])
+
+RUNS.calls.clear()
+RUNS.replies[(IW, "dev", "wlo1", "get", "power_save")] = (0, "Power save: on\n", "")
+RUNS.replies[(IW, "dev", "wlp2", "get", "power_save")] = (1, "", "command failed: No such device (-19)")
+info = eco.wifi_info()
+check("status block: an unreadable interface is None, the rest still read",
+      info == {"iw": True, "interfaces": [{"name": "wlo1", "power_save": True},
+                                          {"name": "wlp2", "power_save": None}]}, info)
+check("eth0 and docker0 never reach iw",
+      not [c for c in RUNS.ran(IW) if "eth0" in c or "docker0" in c], RUNS.calls)
+
+RUNS.calls.clear()
+eco.shutil = no_iw
+info = eco.wifi_info()
+check("no iw: every state None and nothing run",
+      info == {"iw": False, "interfaces": [{"name": "wlo1", "power_save": None},
+                                           {"name": "wlp2", "power_save": None}]}
+      and not RUNS.ran(IW), info)
+code, reply = wifi_cmd("off")
+check("no iw: wifi off refused, says to install iw",
+      code == 1 and reply["ok"] is False and "iw" in reply["reason"] and not RUNS.ran(IW), reply)
+eco.shutil = real_shutil
+
+RUNS.calls.clear()
+code, reply = wifi_cmd("off")
+check("off sets every wireless interface",
+      RUNS.ran(IW, "dev", "wlo1", "set", "power_save", "off")
+      and RUNS.ran(IW, "dev", "wlp2", "set", "power_save", "off")
+      and len(RUNS.ran(IW, "dev")) >= 2, RUNS.calls)
+check("... and replies ok with the state", code == 0 and reply["ok"] is True
+      and reply["reason"] is None and reply["wifi"]["iw"] is True, reply)
+
+RUNS.calls.clear()
+RUNS.replies[(IW, "dev", "wlp2", "set")] = (237, "", "command failed: Operation not supported (-95)")
+code, reply = wifi_cmd("on")
+check("one failing interface: the other is still set",
+      RUNS.ran(IW, "dev", "wlo1", "set", "power_save", "on"), RUNS.calls)
+check("... and the reply is not ok and names it",
+      code == 1 and reply["ok"] is False and "wlp2" in reply["reason"]
+      and "Operation not supported" in reply["reason"] and "wlo1" not in reply["reason"], reply)
+
+for name in ("wlo1", "wlp2"):
+    shutil.rmtree(NET / name)
+check("no wireless interface: status says None", eco.wifi_info() is None)
+code, reply = wifi_cmd("off")
+check("no wireless interface: wifi off refused", code == 1 and reply["ok"] is False
+      and "Wi-Fi" in reply["reason"], reply)
+
+real_emit = eco.emit
+seen = {}
+eco.emit = lambda data, args: seen.update(data)
+eco.cmd_status(argparse.Namespace(level="gentle", deep=False, json=True))
+eco.emit = real_emit
+check("status carries the wifi block", "wifi" in seen and seen["wifi"] is None, seen.get("wifi"))
+seen["wifi"] = {"iw": True, "interfaces": [{"name": "wlo1", "power_save": False},
+                                           {"name": "wlp2", "power_save": None}]}
+check("status text shows it", "Wi-Fi power save: wlo1 off, wlp2 unknown" in eco.render(seen),
+      eco.render(seen))
+
+for name in ("cmd_on", "cmd_off", "cmd_charge", "cmd_wifi"):
+    check(f"{name} holds the state lock", hasattr(getattr(eco, name), "__wrapped__"))
+
+# iw lives in /usr/sbin on Debian and openSUSE, outside a user's PATH.
+seen_path = {}
+eco.shutil = type("S", (), {"which": staticmethod(
+    lambda name, path=None: seen_path.update(path=path) or
+    ("/usr/sbin/iw" if path and "/usr/sbin" in path.split(":") else None))})
+os.environ["PATH"], real_path = "/usr/local/bin:/usr/bin", os.environ["PATH"]
+check("iw is found in /usr/sbin outside the user's PATH", eco.find_iw() == "/usr/sbin/iw", seen_path)
+os.environ["PATH"] = real_path
+eco.shutil = real_shutil
+
+env = dict(os.environ, PATH="/nonexistent")        # nothing real can run, iw least of all
+if os.geteuid() != 0:
+    proc = subprocess.run([sys.executable, str(HELPER), "wifi", "off"],
+                          capture_output=True, text=True, env=env)
+    check("wifi without root: exit 2 and says so", proc.returncode == 2
+          and "needs root" in proc.stderr, proc.stderr)
+bad = subprocess.run([sys.executable, str(HELPER), "wifi", "maybe"],
+                     capture_output=True, text=True, env=env)
+check("wifi accepts only on or off", bad.returncode == 2 and "invalid choice" in bad.stderr, bad.stderr)
+cleanup()
+
+
+# ---------------------------------------------------------------------------
+# 23. AMD: the frequency ceiling where there is no intel_pstate
+# ---------------------------------------------------------------------------
+print("\n\033[1m23. AMD: a frequency ceiling instead of max_perf_pct\033[0m")
+AMD_MAX = "5386028"          # Ryzen 9 8940HX, amd_pstate_max_freq in kHz
+
+
+def cpufreq_dirs():
+    knob = next(k for k in eco.KNOBS if k["id"] == "max_freq")
+    return [pathlib.Path(p).parent for p in eco.expand(knob)]
+
+
+def fake_amd(boost_off=False, amd_files=True):
+    """No intel_pstate, no writable RAPL: amd-pstate's cpufreq files only.
+    With boost off the kernel drops cpuinfo_max_freq to the base clock;
+    amd_pstate_max_freq keeps the boost clock."""
+    fake_sysfs(dict(BASE, max_freq=AMD_MAX))
+    for knob_id in ("max_pct", "rapl_pl1", "rapl_pl2"):
+        os.remove(next(k for k in eco.KNOBS if k["id"] == knob_id)["path"])
+    for d in cpufreq_dirs():
+        (d / "cpuinfo_max_freq").write_text("2401000" if boost_off else AMD_MAX)
+        if amd_files:
+            (d / "amd_pstate_max_freq").write_text(AMD_MAX)
+
+
+fake_sysfs(dict(BASE, max_freq=AMD_MAX))
+for d in cpufreq_dirs():
+    (d / "cpuinfo_max_freq").write_text(AMD_MAX)
+capture(eco.cmd_on, args(level="deep", max_pct=40))
+check("Intel: max_perf_pct moves, scaling_max_freq does not",
+      val("max_pct") == "40" and val("max_freq") == AMD_MAX, (val("max_pct"), val("max_freq")))
+capture(eco.cmd_off, args())
+cleanup()
+
+fake_amd()
+res = capture(eco.cmd_on, args(level="gentle"))
+check("AMD gentle: the ceiling stays", val("max_freq") == AMD_MAX, val("max_freq"))
+capture(eco.cmd_off, args())
+
+res = capture(eco.cmd_on, args(level="deep", max_pct=40))
+check("AMD deep: ok", res["ok"], res)
+check("AMD deep: 40 % of 5386 MHz on every CPU", val("max_freq") == "2154411", val("max_freq"))
+check("AMD deep: self-test checked the ceiling",
+      any(c["id"] == "max_freq" and c["status"] == "pass" for c in res["selftest"]["checks"]),
+      res["selftest"])
+st = capture(eco.cmd_status, args())
+k = next((k for k in st["knobs"] if k["id"] == "max_freq"), None)
+check("status shows the ceiling in MHz", k and k["current_human"] == "2154 MHz"
+      and k["label"] == "CPU ceiling", k)
+check("status names the CPU lever: frequency", st["cpu_eco"] == "freq", st.get("cpu_eco"))
+res = capture(eco.cmd_off, args())
+check("AMD off: restored exactly", res["ok"] and val("max_freq") == AMD_MAX, (res, val("max_freq")))
+
+capture(eco.cmd_on, args(level="deepest", max_pct=40))
+check("AMD deepest: at most 30 %", val("max_freq") == "1615808", val("max_freq"))
+capture(eco.cmd_off, args())
+cleanup()
+
+fake_amd(boost_off=True)
+capture(eco.cmd_on, args(level="deep", max_pct=40))
+check("boost off: still a share of the boost clock, not of base",
+      val("max_freq") == "2154411", val("max_freq"))
+capture(eco.cmd_off, args())
+cleanup()
+
+fake_amd(amd_files=False)
+capture(eco.cmd_on, args(level="deep", max_pct=50))
+check("no amd_pstate_max_freq: cpuinfo_max_freq is the reference",
+      val("max_freq") == "2693014", val("max_freq"))
+capture(eco.cmd_off, args())
+cleanup()
+
+fake_sysfs(BASE)
+st = capture(eco.cmd_status, args())
+check("Intel status names the CPU lever: RAPL", st["cpu_eco"] == "rapl", st.get("cpu_eco"))
+cleanup()
+
+# Boost off (power-profiles-daemon does it in power-saver) lowers
+# cpuinfo_max_freq to the base clock, and the kernel keeps scaling_max_freq
+# under it: the ceiling written is kept as a request and returns with boost.
+real_write_path = eco.write_path
+
+
+def kernel_write(path, value):
+    """scaling_max_freq as cpufreq keeps it: the request, capped at the CPU's
+    current maximum. The request lives next to it, as the kernel's QoS does."""
+    if path.endswith("scaling_max_freq"):
+        d = pathlib.Path(path).parent
+        (d / "request").write_text(str(value))
+        value = min(int(value), int((d / "cpuinfo_max_freq").read_text()))
+    return real_write_path(path, value)
+
+
+def set_boost(on):
+    for d in cpufreq_dirs():
+        top = int(AMD_MAX if on else "2401000")
+        (d / "cpuinfo_max_freq").write_text(str(top))
+        req = int((d / "request").read_text()) if (d / "request").exists() else int(AMD_MAX)
+        (d / "scaling_max_freq").write_text(str(min(req, top)))
+
+
+fake_amd()
+eco.write_path = kernel_write
+set_boost(False)
+res = capture(eco.cmd_on, args(level="deep", max_pct=50))
+check("boost off, ceiling above base: Eco ok, self-test passes",
+      res["ok"] and res["selftest"]["pass"], res)
+check("...the kernel keeps base clock", val("max_freq") == "2401000", val("max_freq"))
+st = capture(eco.cmd_status, args())
+k = next(k for k in st["knobs"] if k["id"] == "max_freq")
+check("...status counts it as at Eco", k["at_eco"] is True, k)
+check("...the uncapped original is remembered as the boost clock, not as base",
+      set(eco.load_state()["knobs"]["max_freq"].values()) == {AMD_MAX},
+      eco.load_state()["knobs"]["max_freq"])
+set_boost(True)
+check("boost back: the written ceiling returns", val("max_freq") == "2693014", val("max_freq"))
+check("...which is no drift", eco.drifted(eco.load_state()) == [], eco.drifted(eco.load_state()))
+res = capture(eco.cmd_on, args(level="deep", max_pct=50))
+check("...and `on` again is a no-op", res.get("noop") is True, res)
+res = capture(eco.cmd_off, args())
+check("off with boost on: back to the full boost clock",
+      res["ok"] and val("max_freq") == AMD_MAX, (res, val("max_freq")))
+cleanup()
+
+fake_amd()
+eco.write_path = kernel_write
+set_boost(True)
+capture(eco.cmd_on, args(level="deep", max_pct=40))
+set_boost(False)
+check("boost off under Eco: the lower ceiling stays", val("max_freq") == "2154411", val("max_freq"))
+res = capture(eco.cmd_off, args())
+check("off with boost off: ok, at base clock until boost returns",
+      res["ok"] and val("max_freq") == "2401000", res)
+set_boost(True)
+check("...then the full boost clock, not a leftover cap", val("max_freq") == AMD_MAX, val("max_freq"))
+cleanup()
+
+fake_amd()
+eco.write_path = kernel_write
+capture(eco.cmd_on, args(level="deep", max_pct=40))
+for d in cpufreq_dirs():
+    kernel_write(str(d / "scaling_max_freq"), "3000000")
+check("someone raises the ceiling: that is drift", len(eco.drifted(eco.load_state())) == 2)
+res = capture(eco.cmd_on, args(level="deep", max_pct=40))
+check("...and `on` puts Eco's back", val("max_freq") == "2154411", (res, val("max_freq")))
+capture(eco.cmd_off, args())
+check("...off restores what was found when it drifted", val("max_freq") == "3000000", val("max_freq"))
+eco.write_path = real_write_path
+cleanup()
+
+# Full speed where the driver repeats it and "automatic" stops the fans.
+fake_sysfs(BASE)
+for board, pwm1, ok in (("8BAB", True, False), ("8BAB", False, True), ("8A17", True, False),
+                        ("8A17", False, True)):
+    sysroot = fake_max_env(board=board)
+    hw = sysroot / "hwmon" / "hwmon6"
+    if pwm1:
+        (hw / "pwm1").write_text("0")
+    elif (hw / "pwm1").exists():
+        (hw / "pwm1").unlink()
+    f = eco.fan_info()
+    check(f"fan_info {board}, pwm1 {'shown' if pwm1 else 'absent'}: full speed "
+          f"{'offered' if ok else 'refused'}",
+          f["full_speed_ok"] is ok and (ok or "every 90 s" in f["full_speed_blocked"]), f)
+cleanup()
+
+# find_iw runs as root: an empty or relative PATH entry is the current
+# directory to shutil.which, and a planted ./iw would run.
+seen = {}
+eco.shutil = type("S", (), {"which": staticmethod(
+    lambda name, path=None: seen.setdefault("path", path))})
+for env_path in ("", "/usr/bin::/bin", "bin:/usr/bin", None):
+    seen.clear()
+    old = os.environ.pop("PATH", None)
+    if env_path is not None:
+        os.environ["PATH"] = env_path
+    eco.find_iw()
+    entries = seen["path"].split(os.pathsep)
+    if old is not None:
+        os.environ["PATH"] = old
+    check(f"find_iw with PATH={env_path!r}: absolute entries only, sbin last",
+          all(os.path.isabs(e) for e in entries) and entries[-2:] == ["/usr/sbin", "/sbin"],
+          entries)
+eco.shutil = real_shutil
+
+# auto_writable with an unreadable board: counted as Victus-S, as elsewhere.
+fake_sysfs(BASE)
+fake_max_env(board="8A17")
+os.remove(eco.BOARD_NAME)
+f = eco.fan_info()
+check("unreadable board: automatic is not promised", f["auto_writable"] is False, f)
+cleanup()
+
+# The board list follows hp-wmi's hp_wmi_feature_boards (master, 2026-11).
+check("Victus-S list has 7.2.9's 8DD6 and master's newer boards",
+      {"8DD6", "8E41", "8F1C", "8A3D", "8E35", "8BAB"} <= eco.VICTUS_S_BOARDS
+      and "8A17" not in eco.VICTUS_S_BOARDS, sorted(eco.VICTUS_S_BOARDS))
+
+# The stall latch: a Max that stopped itself for stalled fans stays off until reboot.
+fake_sysfs(BASE)
+fake_max_env(board="8BAB")
+eco.MAX_STALL_FLAG = str(ROOT / "run" / "max-stalled")
+check("no latch: Max offered", eco.max_support()[0] is True, eco.max_support())
+pathlib.Path(eco.MAX_STALL_FLAG).write_text("fans stopped at 93 °C under Max")
+ok, why = eco.max_support()
+check("latched: no Max until reboot, and the reason is passed on",
+      ok is False and "93 °C" in why and "reboot" in why, why)
+cleanup()
+
+# coretemp's "Package id 0" where there is no x86_pkg_temp zone.
+fake_sysfs(BASE)
+sysroot = ROOT / "sys2"
+(sysroot / "th").mkdir(parents=True)
+eco.THERMAL_GLOB = str(sysroot / "th" / "thermal_zone*")
+hw = sysroot / "hwmon" / "hwmon4"
+hw.mkdir(parents=True)
+(hw / "name").write_text("coretemp")
+for n, label, temp in ((1, "Package id 0", "71000"), (2, "Core 0", "65000")):
+    (hw / f"temp{n}_label").write_text(label)
+    (hw / f"temp{n}_input").write_text(temp)
+eco.HWMON_GLOB = str(sysroot / "hwmon" / "hwmon*")
+check("coretemp Package id 0 when no x86_pkg_temp zone", eco.pkg_temp_c() == 71, eco.pkg_temp_c())
+cleanup()
+
+# k10temp: Tdie where the driver offers it (Tctl carries an offset on some
+# Ryzen and Threadripper parts), else temp1 (Tctl).
+fake_sysfs(BASE)
+sysroot = ROOT / "sys2"
+(sysroot / "th").mkdir(parents=True)
+eco.THERMAL_GLOB = str(sysroot / "th" / "thermal_zone*")
+hw = sysroot / "hwmon" / "hwmon7"
+hw.mkdir(parents=True)
+(hw / "name").write_text("k10temp")
+for n, label, temp in ((1, "Tctl", "87000"), (2, "Tdie", "60000")):
+    (hw / f"temp{n}_label").write_text(label)
+    (hw / f"temp{n}_input").write_text(temp)
+eco.HWMON_GLOB = str(sysroot / "hwmon" / "hwmon*")
+check("k10temp with Tdie: the die temperature, not Tctl", eco.pkg_temp_c() == 60, eco.pkg_temp_c())
+cleanup()
+
+# k10temp's Tctl stands in for x86_pkg_temp on AMD.
+fake_sysfs(BASE)
+sysroot = ROOT / "sys2"
+(sysroot / "th" / "thermal_zone0").mkdir(parents=True)
+(sysroot / "th" / "thermal_zone0" / "type").write_text("acpitz")
+(sysroot / "th" / "thermal_zone0" / "temp").write_text("40000")
+eco.THERMAL_GLOB = str(sysroot / "th" / "thermal_zone*")
+for n, name, temp in ((2, "acpitz", "40000"), (7, "k10temp", "64875")):
+    (sysroot / "hwmon" / f"hwmon{n}").mkdir(parents=True)
+    (sysroot / "hwmon" / f"hwmon{n}" / "name").write_text(name)
+    (sysroot / "hwmon" / f"hwmon{n}" / "temp1_input").write_text(temp)
+eco.HWMON_GLOB = str(sysroot / "hwmon" / "hwmon*")
+check("package temperature from k10temp", eco.pkg_temp_c() == 64, eco.pkg_temp_c())
 cleanup()
 
 # ---------------------------------------------------------------------------

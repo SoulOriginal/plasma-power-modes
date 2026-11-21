@@ -14,6 +14,8 @@
        - turn the battery charge limit on (stop at 50..95 %) or off, which
          enables or disables the ecomode-charge service; it only ever
          writes "auto" or "inhibit-charge" to charge_behaviour;
+       - turn Wi-Fi power save on or off on every wireless interface, through
+         `iw dev <interface> set power_save on|off`;
        - read the CPU energy counter averaged over 1..10 s windows, no finer
          than the watts sampler publishes (`on` samples 1 s windows too; the
          counter itself stays root-only). One command at a time: they share

@@ -69,7 +69,16 @@ echo "Installing Power Modes..."
 # ── 1. What this machine has ────────────────────────────────────────────────
 missing=0
 has plasmashell || die "KDE Plasma is not installed"
-plasma=$(plasmashell --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
+# plasmashell needs a display to print its version: over ssh it aborts
+# (and leaves a core dump), so it is asked only where there is one.
+plasma=
+if [[ -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} ]]; then
+    plasma=$({ plasmashell --version 2>/dev/null || true; } | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)
+fi
+if [[ -z $plasma ]] && has kpackagetool6; then
+    plasma=6
+    say "plasma    no display to ask plasmashell; kpackagetool6 says Plasma 6"
+fi
 [[ "${plasma%%.*}" -ge 6 ]] || die "Plasma 6 is needed, found ${plasma:-unknown}"
 say "plasma    $plasma"
 has python3 || die "python3 is missing: $(pkg_hint 'python|python3|python3|python3')"
@@ -87,6 +96,7 @@ if ! has powerprofilesctl; then
 fi
 python3 -c 'import gi' 2>/dev/null \
     || warn "PyGObject not found: Max needs it - $(pkg_hint 'python-gobject|python3-gobject|python3-gobject|python3-gi')"
+has iw || [[ -x /usr/sbin/iw || -x /sbin/iw ]] || warn "iw not found: the Wi-Fi power save switch needs it - $(pkg_hint 'iw|iw|iw|iw')"
 [[ -d /sys/class/powercap/intel-rapl:0 ]] \
     || warn "no Intel RAPL: Eco has no power limits to set on this CPU"
 
@@ -131,6 +141,9 @@ say "verified  helpers respond"
 import json, sys
 d = json.load(sys.stdin)
 b, g = d.get("battery") or {}, d.get("dgpu") or {}
+print("  eco       " + {"rapl": "CPU power limits and clock ceiling",
+                        "freq": "CPU clock ceiling only (no power limit to write)"}
+      .get(d.get("cpu_eco"), "no CPU control, the dGPU only"))
 print("  max       " + ("available" if d.get("max_supported") else
                         "not on this machine (" + str(d.get("max_unsupported_reason")) + ")"))
 print("  battery   " + ("charge limit available" if b.get("charge_supported") else

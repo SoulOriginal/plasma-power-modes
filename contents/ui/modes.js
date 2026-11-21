@@ -20,6 +20,9 @@ function commandsFor(from, to, o) {
                 " --max-pct " + pct
     var ecoOff = "pkexec " + o.helper + " --json off"
     var fans = FAN_MODES.indexOf(o.fans) >= 0 ? o.fans : "auto"
+    // Full speed the board cannot leave safely (fans.full_speed_blocked):
+    // Max runs with the firmware's curve instead of failing to start.
+    if (o.status && o.status.fans && o.status.fans.full_speed_ok === false) fans = "auto"
     var maxOn = "pkexec " + o.maxHelper + " --json on --fans " + fans +
                 (o.gpuBoost ? " --gpu-boost" : "")
     var maxOff = "pkexec " + o.maxHelper + " --json off"
@@ -257,8 +260,23 @@ function gpuCapText(caps, runtime) {
     return s
 }
 
-// The level descriptions, shared by the popup and the settings.
-function levelText(level, maxPct) {
+// The level descriptions, shared by the popup and the settings. cpuEco is
+// the status's cpu_eco: "freq" where the CPU offers no power limit to write
+// (AMD), so Eco has only a clock ceiling; anything else reads as Intel.
+function levelText(level, maxPct, cpuEco) {
+    if (cpuEco === "freq") {
+        if (level === "deepest")
+            return "CPU ceiling " + Math.min(maxPct, 30) + " % of the boost clock; " +
+                   "dGPU ≤ 900 MHz with its memory at the lowest clock. " +
+                   "Everything still works, slowly. For a machine left alone " +
+                   "or a battery that has to last."
+        if (level === "deep")
+            return "CPU ceiling " + maxPct + " % of the boost clock; dGPU ≤ 1500 MHz. " +
+                   "Nothing breaks, heavy work runs slower."
+        return "This CPU has no power limit Eco can write, so Gentle leaves " +
+               "it as it is and only lets the dGPU sleep when idle. Deep caps " +
+               "the clock."
+    }
     if (level === "deepest")
         return "CPU 20 W sustained, 25 W bursts, ceiling " + Math.min(maxPct, 30) +
                " %; dGPU ≤ 900 MHz with its memory at the lowest clock. " +
@@ -271,6 +289,38 @@ function levelText(level, maxPct) {
            "budget, so interactive work feels unchanged. The dGPU is untouched."
 }
 
+// The radio labels in the settings.
+function levelLabel(level, cpuEco) {
+    if (level === "deepest") return "Deepest: as low as it goes"
+    if (level === "deep")
+        return cpuEco === "freq" ? "Deep: also cap the clock and the GPU"
+                                 : "Deep: also cap bursts, frequency and the GPU"
+    return "Gentle: invisible to running apps"
+}
+
+// hp-wmi after 6.18 on a Victus-S board (status fans.zeroes_fans) sets the
+// fan targets to 0 as "automatic"; every power-profile change restarts the
+// EC's 120 s manual-fan countdown with them, so the fans can stand still.
+function fanDriverWarning(st) {
+    var fans = (st && st.fans) || {}
+    if (fans.zeroes_fans !== true) return ""
+    return "This kernel's hp-wmi driver can stop the fans for up to 2 minutes " +
+           "after every power-profile change (KDE slider, Follow and Sync here " +
+           "too), also under load. Max is off for that reason."
+}
+
+// The hint under the settings' ceiling spin box.
+function ceilingHint(cpuEco) {
+    if (cpuEco === "freq")
+        return "Percent of the highest boost clock. At or below base ÷ boost " +
+               "(44 % on a Ryzen 9 8940HX) it already does what turning boost " +
+               "off would. Deepest never goes above 30 %."
+    return "Percent of the highest turbo P-state, not of base clock. " +
+           "At or below base ÷ max turbo (42 % on an i9-13900HX) it already " +
+           "does what disabling Turbo Boost would. Deepest never goes " +
+           "above 30 %."
+}
+
 // Why the fans run at full speed when no Max with "max" fans asks for it:
 // on a Victus-S board the EC holds full speed until two minutes pass
 // without a Max change; elsewhere (fans.auto_writable) nothing holds them
@@ -281,6 +331,11 @@ function fanHoldText(st, nowSec) {
     if (fans.pwm_enable !== "0") return ""
     var m = st.max
     if (m && m.fans_state === "max") return ""
+    // hp-wmi after 6.18 on a Victus-S board: it re-sends full speed itself
+    // and nothing here may write automatic (fans.full_speed_blocked).
+    if (fans.full_speed_ok === false && fans.full_speed_blocked)
+        return "Full speed, held by the kernel driver until a reboot: " +
+               fans.full_speed_blocked
     if (fans.auto_writable === true)
         return m ? "Full speed: Max puts the fans back to automatic within 30 s"
                  : "Full speed, not set by this widget: pkexec ecomode-max fans auto "
@@ -331,7 +386,11 @@ function statusWithMax(st, max) {
     for (var k in st) out[k] = st[k]
     out.mode = "max"
     out.max = max
-    out.fans = { available: (st.fans || {}).available, rpm: [], pwm_enable: null }
+    var f = st.fans || {}
+    out.fans = { available: f.available, rpm: [], pwm_enable: null }
+    // Whether full speed is offered does not change with Max.
+    if (f.full_speed_ok !== undefined) out.fans.full_speed_ok = f.full_speed_ok
+    if (f.full_speed_blocked !== undefined) out.fans.full_speed_blocked = f.full_speed_blocked
     out.pkg_temp_c = null
     return out
 }
@@ -352,6 +411,28 @@ function chargeCommand(helper, on, stop, log) {
 // No root: the history file is world-readable.
 function chargeHistoryCommand(helper, hours) {
     return helper + " --json charge-history --hours " + (hours === 168 ? 168 : 24)
+}
+
+// ── Wi-Fi power save ────────────────────────────────────────────────────────
+// status.wifi: null without Wi-Fi, else { iw, interfaces: [{ name, power_save }] }
+// with power_save true, false or null (unreadable).
+function wifiCommand(helper, on) {
+    return "pkexec " + helper + " --json wifi " + (on === true ? "on" : "off")
+}
+
+// On while any interface saves, so one press turns them all off.
+function wifiPowerSaveOn(wifi) {
+    return !!wifi && wifi.interfaces.some(function(i) { return i.power_save === true })
+}
+
+function wifiHint(wifi) {
+    if (!wifi) return "No Wi-Fi card found"
+    if (!wifi.iw) return "Needs the iw tool (package iw)"
+    if (wifiPowerSaveOn(wifi))
+        return "On: the card sleeps between packets, so the first request after a pause can wait 100 ms or more"
+    if (wifi.interfaces.some(function(i) { return i.power_save === false }))
+        return "Off: no wake-up delay, about 1 W more on battery. Back on after a reboot"
+    return "State unknown: iw could not read it"
 }
 
 // ── Battery care chart ──────────────────────────────────────────────────────

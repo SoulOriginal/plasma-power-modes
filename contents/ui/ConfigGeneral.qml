@@ -16,6 +16,7 @@ Kirigami.FormLayout {
     // Internal (remembered by the widget itself); declared so the config
     // dialog has somewhere to put it.
     property string cfg_lastMode
+    property string cfg_cpuEco
     // Legacy, replaced by fansMode: it still decides until a fan mode is
     // picked (main.qml), and the dialog needs somewhere to put it.
     property bool cfg_fansMax
@@ -49,11 +50,9 @@ Kirigami.FormLayout {
         spacing: Kirigami.Units.smallSpacing
 
         Repeater {
-            model: [
-                { id: "gentle", text: "Gentle: invisible to running apps" },
-                { id: "deep", text: "Deep: also cap bursts, frequency and the GPU" },
-                { id: "deepest", text: "Deepest: as low as it goes" }
-            ]
+            model: ["gentle", "deep", "deepest"].map(function(id) {
+                return { id: id, text: Modes.levelLabel(id, page.cfg_cpuEco) }
+            })
             delegate: ColumnLayout {
                 required property var modelData
                 spacing: 0
@@ -68,7 +67,7 @@ Kirigami.FormLayout {
                     wrapMode: Text.WordWrap
                     opacity: 0.7
                     font: Kirigami.Theme.smallFont
-                    text: Modes.levelText(modelData.id, maxPctSpin.value)
+                    text: Modes.levelText(modelData.id, maxPctSpin.value, page.cfg_cpuEco)
                 }
             }
         }
@@ -125,10 +124,7 @@ Kirigami.FormLayout {
         wrapMode: Text.WordWrap
         opacity: 0.7
         font: Kirigami.Theme.smallFont
-        text: "Percent of the highest turbo P-state, not of base clock. " +
-              "At or below base ÷ max turbo (42 % on an i9-13900HX) it already " +
-              "does what disabling Turbo Boost would. Deepest never goes " +
-              "above 30 %."
+        text: Modes.ceilingHint(page.cfg_cpuEco)
     }
 
     SpinBox {

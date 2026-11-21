@@ -17,7 +17,8 @@ Item {
     readonly property var cpu: st.cpu || ({})
     readonly property var fans: st.fans || ({})
     // Fans inside Max: what actually runs, not only the remembered choice.
-    readonly property string fansShown: (st.max ? st.max.fans : root.fansMode) || "auto"
+    readonly property string fansShown: fans.full_speed_ok === false ? "auto"
+        : (st.max ? st.max.fans : root.fansMode) || "auto"
     // Re-evaluated whenever a new status arrives; that is often enough for
     // "keep-alive N s ago".
     readonly property real nowSec: { st; return Date.now() / 1000 }
@@ -301,7 +302,7 @@ Item {
                     wrapMode: Text.WordWrap
                     font: Kirigami.Theme.smallFont
                     opacity: 0.75
-                    text: Modes.levelText(root.level, root.maxPct)
+                    text: Modes.levelText(root.level, root.maxPct, root.status && root.status.cpu_eco)
                 }
             }
 
@@ -332,6 +333,7 @@ Item {
                               { id: "boost", text: "Boost" }]
                     current: full.fansShown
                     allowed: !root.busy && full.fans.available === true
+                    isEnabled: function(id) { return id === "auto" || full.fans.full_speed_ok !== false }
                     onPicked: function(id) { root.setFans(id) }
                 }
                 PC3.Label {
@@ -339,7 +341,10 @@ Item {
                     wrapMode: Text.WordWrap
                     font: Kirigami.Theme.smallFont
                     opacity: 0.7
-                    text: full.fansShown === "max"
+                    text: full.fans.full_speed_ok === false && full.fans.full_speed_blocked
+                        ? "The firmware's own fan curve. Max and Boost are off: "
+                          + full.fans.full_speed_blocked + "."
+                        : full.fansShown === "max"
                         ? (full.fans.auto_writable === true
                            ? "Full speed while Max runs; automatic again as soon as Max "
                              + "ends, pauses or you switch."
@@ -648,6 +653,14 @@ Item {
                 readonly property var bat: st.battery || null
                 title: "Laptop"
                 icon: st.on_ac === false ? "battery-good" : "ac-adapter"
+                PC3.Label {
+                    visible: text !== ""
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    font: Kirigami.Theme.smallFont
+                    color: Kirigami.Theme.neutralTextColor
+                    text: Modes.fanDriverWarning(st)
+                }
                 Stat {
                     label: "Power source"
                     value: st.on_ac === false ? "battery" : st.on_ac === true ? "AC adapter" : "?"
@@ -741,6 +754,16 @@ Item {
                     history: root.chargeHistory
                     hours: root.chargeHours
                     onHoursPicked: function(h) { root.chargeHours = h }
+                }
+
+                // Wi-Fi power save: shows the card's real state, set by hand.
+                Toggle {
+                    Layout.topMargin: Kirigami.Units.smallSpacing
+                    enabled: !root.busy && !!(st.wifi && st.wifi.iw)
+                    text: "Wi-Fi power save"
+                    hint: Modes.wifiHint(st.wifi)
+                    on: Modes.wifiPowerSaveOn(st.wifi)
+                    onToggled: function(want) { root.setWifiPowerSave(want) }
                 }
             }
 
