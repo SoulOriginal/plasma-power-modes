@@ -250,8 +250,10 @@ earlier. The same driver would do it on the 16-wf0. So:
   or below for a minute it puts them back to automatic and keeps watching;
   the popup's Laptop card shows what it found (`journalctl -t
   ecomode-fanwatch` has the details). Measured on the OMEN 16-ap0xxx with
-  Linux 7.2: after boot its fans stayed at 0 rpm under full CPU load up to
-  78 °C until the watch ran them up.
+  Linux 7.2: the fans stand still for the 120 s after each driver load or
+  profile change, then the controller's own curve comes back; inside that
+  window they stayed at 0 rpm under full CPU load up to 78 °C until the
+  watch ran them up.
 
 ### Battery care
 
