@@ -19,7 +19,7 @@ popup says why.
 
 | Mode | What changes |
 |---|---|
-| Eco | Lowers the CPU's power limits (RAPL PL1/PL2) and frequency ceiling, and at the deeper levels caps the NVIDIA GPU's clocks. Three levels: Gentle, Deep, Deepest. |
+| Eco | Lowers the CPU's power limits (RAPL PL1/PL2) and frequency ceiling, and at the deeper levels caps the NVIDIA GPU's clocks. Three levels: Gentle, Deep, Deepest. On AMD, which offers no power limit to write, Deep and Deepest cap the clock instead. |
 | Normal | Nothing. Everything Eco changed is written back to the exact values it found. |
 | Max | HP OMEN 16-wf0 and 17-ck1xxx. Keeps the laptop's embedded controller in its performance state (on the 16-wf0 that is what stops the CPU from falling back to 44 W after two minutes). Optional fan modes and NVIDIA Dynamic Boost. |
 
@@ -37,6 +37,8 @@ Alongside the modes:
 * The popup lists CPU limits and what limits the CPU right now (power limit,
   temperature, PROCHOT), the GPU's state, load, clocks and draw, the processes
   that keep it awake, battery health and time left.
+* A switch for the Wi-Fi card's power save, which the kernel turns on by
+  itself and which delays the first request after every pause.
 
 ## Measured results
 
@@ -107,6 +109,23 @@ one. HP's firmware rewrites the CPU power limits whenever the power profile
 changes (Fn+P, the KDE slider), so the widget puts Eco back after every
 profile change and records the firmware's new value as the one to restore.
 A value that someone else changed after Eco wrote it is left alone.
+
+**On AMD** the powercap interface only counts energy; it has no limits to
+write, and there is no `intel_pstate`. Eco then caps `scaling_max_freq`
+(amd-pstate) as a share of the highest boost clock, at Deep and Deepest;
+Gentle leaves the CPU alone and only lets the dGPU sleep. Measured on a
+Ryzen 9 8940HX (OMEN 16-ap0xxx) under an all-thread load, against 56 W
+sustained without a cap:
+
+| Ceiling | 70 % | 60 % | 50 % | 40 % | 30 % |
+|---|---|---|---|---|---|
+| Package power | 52 W | 44 W | 37 W | 28 W | 26 W |
+
+power-profiles-daemon turns boost off in power-saver, and the kernel then
+keeps the ceiling under the base clock on its own. Eco counts that as
+applied, remembers an uncapped ceiling as the full boost clock rather than
+the base clock it reads at that moment, and Normal brings the full clock
+back once boost returns.
 
 The GPU caps use clock locks because this laptop's vBIOS refuses
 `nvidia-smi -pl` (power limits). A sleeping GPU is never woken to lock it. A
@@ -191,6 +210,28 @@ worst one redundant write every 30 s. The popup says so in the Max card.
 `power-saver` reads as `cool` or `quiet` here (the firmware offers no
 `low-power`), and the widget recognises both.
 
+**Fans on newer `hp-wmi` (Linux 7.1 and later) on Victus-S boards.** That
+driver writes the fan targets `0x2E {0x00, 0x00}` as "automatic" when it
+loads and on `pwm1_enable=2`. The controller follows those targets while
+its manual-fan countdown runs (EC `0x63`, 120 s), and every `0x10`, sent by
+every `platform_profile` write, starts it again. OmenMon, a Windows tool for
+these laptops, resets the targets with `{0xFF, 0xFF}` instead. On an OMEN 16-ap0xxx (board 8E35,
+Linux 7.2) a Max session held the fans at 0 rpm under full load until the
+CPU throttled itself at 100 °C; nothing in that board's firmware steps in
+earlier. The same driver would do it on the 16-wf0. So:
+
+* Max is refused wherever `hp-wmi` shows a `pwm1` file next to
+  `pwm1_enable`, which it does on Victus-S boards only and only in these
+  versions. Full fan speed and automatic are never written there either,
+  and the popup warns that every power-profile change can stop the fans
+  for up to two minutes.
+* Max needs a CPU temperature and fan readings to start, and refuses when
+  the fans already read 0 rpm on a hot CPU.
+* While Max runs, a fan stall guard checks every 5 s: when every fan has
+  read 0 rpm for 20 s with the CPU at 75 °C or more, it sets the fans to
+  full speed, ends Max and keeps it off until the next reboot. It also ends
+  Max when it cannot read the temperature or the fans for 30 s.
+
 ### Battery care
 
 ```mermaid
@@ -233,21 +274,40 @@ although the firmware supports it. [`kernel/hp-wmi-charge`](kernel/hp-wmi-charge
 adds it to the kernel's own `hp-wmi` driver through DKMS. See its README for
 what it changes and the checks it runs before it replaces anything.
 
+### Wi-Fi power save
+
+The kernel turns 802.11 power save on for every Wi-Fi card when it is built
+with `CONFIG_CFG80211_DEFAULT_PS` (Manjaro's is), and NetworkManager leaves it
+alone unless `wifi.powersave` is set. While it is on, the card sleeps between
+packets, and the first request after a pause waits for it to wake. On
+Realtek's rtw89 cards (the 16-wf0 has an RTL8852CE) people report pings to
+the router jumping to 15–200 ms that way; with steady traffic the card hardly
+sleeps, and here the router answered in 1–2 ms either way.
+
+The switch in the Laptop card shows the card's real state and sets it by
+hand (`iw dev <card> set power_save on|off` on every Wi-Fi card). Off costs
+roughly 0.5–1.5 W according to published measurements; it was not measured
+here. The setting survives reconnects and suspend. A reboot turns power save
+back on, and the switch then shows that. If NetworkManager has
+`wifi.powersave` set, it writes its own value on every connect.
+
 ## Requirements
 
 | | Needed for |
 |---|---|
 | KDE Plasma 6 | the widget (tested on 6.7; following the KDE slider needs Plasma's D-Bus QML module, present in recent 6.x) |
 | Python 3.9 or newer, polkit, systemd | the helpers |
-| An Intel CPU with RAPL and `intel_pstate` | Eco's CPU limits and the "Limited by" line |
+| An Intel CPU with RAPL and `intel_pstate` | Eco's CPU power limits and the "Limited by" line (on AMD Eco caps the clock through amd-pstate) |
 | power-profiles-daemon | Max and following the slider (it cannot run next to TLP or auto-cpufreq) |
 | PyGObject | Max |
 | NVIDIA's driver with `nvidia-smi` | GPU clock caps, GPU readings, Dynamic Boost |
 | A battery driver with `charge_behaviour` | Battery care |
-| HP OMEN 16-wf0 (board 8BAB) or 17-ck1xxx (board 8A17) | Max; the charge control module is for 8BAB only |
+| `iw` | the Wi-Fi power save switch |
+| HP OMEN 16-wf0 (board 8BAB) or 17-ck1xxx (board 8A17) | Max (on 8BAB with `hp-wmi` up to Linux 6.18); the charge control module is for 8BAB only |
 
 Tested on Manjaro (OMEN 16) and on Nobara 44, a Fedora derivative (OMEN 17,
-Linux 7.2, Plasma 6.7, Python 3.14). The installer also knows the package
+Linux 7.2, Plasma 6.7, Python 3.14); Eco also on Manjaro with Linux 7.2 on
+an OMEN 16-ap0xxx (Ryzen). The installer also knows the package
 names for Arch, EndeavourOS, openSUSE and Debian or Ubuntu (Plasma 6 releases
 such as Kubuntu 24.10 or later, Debian 13, KDE neon), but those have not been
 tried. Reports are welcome.
@@ -303,6 +363,7 @@ pkexec ecomode charge on --log on    # with the Battery care log (journal, chart
 pkexec ecomode charge off
 ecomode charge-history --hours 168   # what the chart shows: 24 or 168 hours
 ecomode set-profile balanced         # move the KDE slider (no root)
+pkexec ecomode wifi off              # Wi-Fi power save off until reboot (or on)
 journalctl -t ecomode-charge         # Battery care decisions, with reasons
 pkexec ecomode-max on --fans boost --gpu-boost
 pkexec ecomode-max off
@@ -316,8 +377,8 @@ Add `--json` for machine-readable output.
 
 | Feature | Elsewhere |
 |---|---|
-| Max | Button disabled with the reason. It needs board 8BAB or 8A17 and `hp-wmi` with a performance profile. Another OMEN: see Contributing. |
-| Eco CPU limits | Knobs the machine lacks are skipped. |
+| Max | Button disabled with the reason. It needs board 8BAB or 8A17, `hp-wmi` with a performance profile, and on a Victus-S board a driver that does not zero the fan targets (see above). Another OMEN: see Contributing. |
+| Eco CPU limits | Knobs the machine lacks are skipped. On AMD: a clock ceiling at Deep and Deepest, no power limits. |
 | GPU clock caps | Only on an NVIDIA card (found by PCI vendor and class) on NVIDIA's driver. With nouveau or no NVIDIA card, Eco changes the CPU only. |
 | "Limited by" | Intel only; the register means something else on AMD. |
 | Battery care | Greyed out where the battery driver offers no `charge_behaviour`. |
@@ -358,7 +419,8 @@ node tests/test_modes.mjs        # the widget's logic
 They run against a fake sysfs and a fake command runner, without root, and
 never touch the real machine. They include machines without an NVIDIA GPU,
 with nouveau, without a battery, with a battery that offers no charge
-control, and with a CPU that is not Intel.
+control, with an AMD CPU (amd-pstate, boost switched off under Eco), and
+with fans that stop under Max.
 
 ## Contributing
 
@@ -376,6 +438,27 @@ and a minute of CPU load with the watts sampler on, as
 
 ### Unreleased
 
+* **Eco on AMD**: where the CPU offers no power limit to write, Deep and
+  Deepest cap the clock through amd-pstate. A ceiling the kernel lowers with
+  boost off counts as applied, and Normal restores the full boost clock.
+  The package temperature comes from k10temp (Tdie where present).
+* **Stopped fans under Max**: Max is refused where `hp-wmi` sets the fan
+  targets to 0 as "automatic" (Linux 7.1 and later on Victus-S boards), and
+  without temperature or fan readings. A fan stall guard ends Max, with the
+  fans at full speed, when they read 0 rpm on a hot CPU, and keeps it off
+  until reboot. The popup warns on such kernels. The Victus-S board list
+  follows the driver's current table.
+* **Battery chart**: the band Battery care keeps the charge in, time
+  gridlines, a gradient under the line and a quieter sleep shade; labels
+  follow the data shown, not the button just pressed.
+* The installer works over ssh (it no longer needs a display to ask
+  plasmashell its version) and says what Eco can do on the machine.
+* `iw` is looked up in absolute directories only, `ecomode status` no longer
+  promises automatic fans for an unreadable board, and the polkit policy
+  lists the Wi-Fi switch.
+* **Wi-Fi power save switch** in the Laptop card: shows whether the card
+  sleeps between packets and turns that off or on by hand
+  (`ecomode wifi on|off`); `ecomode status` reports it.
 * **HP OMEN 17-ck1xxx (board 8A17)**: Max is available, measured
   (`docs/8A17-measurements.md`), with the popup saying what it can and
   cannot do there.
