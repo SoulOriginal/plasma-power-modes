@@ -771,7 +771,8 @@ check("early, automatic writable (8A17): back to 2 after the cool spell",
 # 15b. fan stall guard: fans at 0 rpm on a hot package end Max
 # ---------------------------------------------------------------------------
 print("\n\033[1m15b. fan stall guard\033[0m")
-for fans, can_auto in (("auto", False), ("max", False), ("boost", False), ("auto", True)):
+for fans, can_auto in (("auto", False), ("max", False), ("boost", False), ("early", False),
+                       ("auto", True)):
     k, hw, ppd, store, clock = make(fans=fans, can_auto=can_auto)
     k.start(1)
     hw.writes.clear()
@@ -779,22 +780,44 @@ for fans, can_auto in (("auto", False), ("max", False), ("boost", False), ("auto
         k.on_guard(92, [0, 0])
     check(f"{fans}, can_auto={can_auto}: {mx.FAN_STALL_POLLS - 1} stalled polls are not enough", k.running)
     k.on_guard(93, [0, 0])
-    check(f"{fans}, can_auto={can_auto}: {mx.FAN_STALL_POLLS} in a row end Max", not k.running)
-    check("...and latch it off until reboot", "93 °C" in (store.stalled or ""), store.stalled)
-    check("...with the fans at full speed and never handed back to 2",
-          ("pwm", "0") in hw.writes and ("pwm", "2") not in hw.writes, hw.writes)
+    check(f"{fans}, can_auto={can_auto}: {mx.FAN_STALL_POLLS} in a row run the fans up at once",
+          ("pwm", "0") in hw.writes and k.running, (hw.writes, k.running))
+    k.on_guard(93, [0, 0])
+    check("...while it watches whether they turn", k.running)
+    k.on_guard(91, [4800, 5100])
+    check("...they turn: the fans had stopped, Max ends", not k.running)
+    check("...and is latched off until reboot", "93 °C" in (store.stalled or ""), store.stalled)
+    check("...the fans stay at full speed, never handed back to 2",
+          ("pwm", "2") not in hw.writes, hw.writes)
     check("...and the reason says what happened",
           "fans stopped at 93" in (store.last or {}).get("reason", ""), store.last)
+
+# A kernel that cannot read the fans (8BAB before hp-wmi read its tachometers)
+# reads 0 rpm at any speed: even full speed proves nothing.
+k, hw, ppd, store, clock = make(fans="auto")
+k.start(1)
+for _ in range(mx.FAN_STALL_POLLS):
+    k.on_guard(90, [0, 0])
+for _ in range(mx.FAN_PROVE_POLLS - 1):
+    k.on_guard(90, [0, 0])
+check("tachometers still at 0 after full speed: Max goes on while it waits", k.running)
+k.on_guard(90, [0, 0])
+check(f"...{mx.FAN_PROVE_POLLS} polls at full speed with 0 rpm: Max ends",
+      not k.running and "even at full speed" in store.last.get("reason", ""), store.last)
+check("...latched too (no restart loop), with that reason",
+      "even at full speed" in (store.stalled or ""), store.stalled)
+check("the proof window is 15 s", mx.FAN_PROVE_POLLS * mx.TEMP_POLL_SECS == 15)
 
 check("the guard waits 20 s: a fan spinning up is not a stall",
       mx.FAN_STALL_POLLS * mx.TEMP_POLL_SECS == 20)
 for temp, stops in ((74, False), (75, True)):
     k, hw, ppd, store, clock = make(fans="auto")
     k.start(1)
+    hw.writes.clear()
     for _ in range(mx.FAN_STALL_POLLS):
         k.on_guard(temp, [0, 0])
-    check(f"{temp} °C with every fan at 0 rpm: {'stall' if stops else 'the EC may idle the fans'}",
-          k.running is not stops)
+    check(f"{temp} °C with every fan at 0 rpm: {'a stall, fans run up' if stops else 'the EC may idle the fans'}",
+          (("pwm", "0") in hw.writes) is stops, hw.writes)
     k.stop("off")
 k, hw, ppd, store, clock = make(fans="auto")
 k.start(1)

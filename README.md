@@ -234,8 +234,11 @@ earlier. The same driver would do it on the 16-wf0. So:
   the fans already read 0 rpm on a hot CPU.
 * While Max runs, a fan stall guard checks every 5 s: when every fan has
   read 0 rpm for 20 s with the CPU at 75 °C or more, it sets the fans to
-  full speed, ends Max and keeps it off until the next reboot. It also ends
-  Max when it cannot read the temperature or the fans for 30 s.
+  full speed and watches the tachometers for 15 s. If they move, the fans
+  had stopped; if they stay at 0, the kernel cannot read them (older
+  `hp-wmi` reads 0 rpm at any speed on the 16-wf0). Either way Max ends,
+  says which, and stays off until the next reboot, the fans at full speed.
+  It also ends Max when it cannot read the temperature or the fans for 30 s.
 
 ### Battery care
 
@@ -443,6 +446,9 @@ and a minute of CPU load with the watts sampler on, as
 
 ### Unreleased
 
+* The fan stall guard proves a stall at full speed before it acts on it,
+  so a kernel that reads 0 rpm at any speed is named as such instead of
+  being taken for stopped fans.
 * **Early** fan mode in Max: full speed from 75 °C until three minutes at
   or below 60 °C, for long heavy jobs (Boost stays at 85 / 65 °C). The
   panel shows `MAX·B+`.

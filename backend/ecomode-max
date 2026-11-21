@@ -141,6 +141,12 @@ TEMP_POLL_SECS = 5         # how often the temperature is checked (boost, stall 
 FAN_STALL_C = 75
 FAN_STALL_POLLS = 4
 FAN_BLIND_POLLS = 6
+# A stall is then proven at full speed: the guard runs the fans up and waits
+# FAN_PROVE_POLLS (15 s) for a tachometer to move. One that stays at 0 even
+# then is a kernel that cannot read the fans (8BAB before hp-wmi learnt its
+# tachometers reads 0 rpm at any speed), not proof that they stopped - but
+# a guard that cannot see ends Max all the same.
+FAN_PROVE_POLLS = 3
 
 POWERD = "nvidia-powerd.service"
 GPU_SCAN_SECS = 30      # sampler: how often it looks who holds the dGPU
@@ -199,6 +205,7 @@ class Keeper:
         self.stall_polls = 0        # stall guard: hot polls with every fan at 0 rpm
         self.blind_polls = 0        # ...and polls it could not read
         self.fans_guarded = False   # the guard ran the fans up: nothing hands them back
+        self.prove_polls = None     # polls since the guard ran them up, None before
 
     def now(self):
         return int(self.clock.time())
@@ -422,21 +429,39 @@ class Keeper:
                 self.stop("fan guard had no reading of the temperature or the fans")
             return
         self.blind_polls = 0
+        if self.prove_polls is not None:
+            self._prove(rpms)
+            return
         if not (temp_c >= FAN_STALL_C and all(r == 0 for r in rpms)):
             self.stall_polls = 0
             return
         self.stall_polls += 1
         if self.stall_polls < FAN_STALL_POLLS:
             return
+        # Full speed first, whatever comes next; then see whether they turn.
         ok, err = self.hw.write_pwm(FANS_MAX)
         self.fans_guarded = True
         self.fans_hot = True
         self._reached_ec()
-        reason = f"fans stopped at {temp_c} °C under Max"
-        # Off until reboot: the widget's Follow would otherwise start it again.
+        self.stall_temp = temp_c
+        self.stall_write = None if ok else f"full speed failed: {err}"
+        self.prove_polls = 0
+
+    def _prove(self, rpms):
+        """After the guard ran the fans up: a tachometer that moves proves
+        they had stopped; one still at 0 after FAN_PROVE_POLLS cannot read
+        them. Either way Max ends, latched off until reboot (the widget's
+        Follow would otherwise start it again), the fans at full speed."""
+        self.prove_polls += 1
+        if any(r > 0 for r in rpms):
+            reason = f"fans stopped at {self.stall_temp} °C under Max"
+        elif self.prove_polls >= FAN_PROVE_POLLS:
+            reason = (f"fans read 0 rpm at {self.stall_temp} °C, even at full speed: "
+                      "this kernel's hp-wmi does not read them, and Max needs that for its fan guard")
+        else:
+            return
         self.store.save_stalled(reason)
-        self.stop(reason + "; " + ("they run at full speed now" if ok
-                                   else f"full speed failed: {err}"))
+        self.stop(reason + "; " + (self.stall_write or "they run at full speed now"))
 
     def _write_pwm(self, value):
         """Every fan write of the keeper's own: the stall guard starts its
@@ -1130,7 +1155,8 @@ def cmd_on(args):
     if temp is None or not rpms:
         return fail(args, "no CPU temperature or fan reading for the fan guard")
     if temp >= FAN_STALL_C and all(r == 0 for r in rpms):
-        return fail(args, f"the fans read 0 rpm at {temp} °C already")
+        return fail(args, f"the fans read 0 rpm at {temp} °C already (stopped, "
+                          "or a kernel that cannot read them)")
     if not ppd_available():
         return fail(args, "power-profiles-daemon is not running")
     if not user_manager_active(uid):
