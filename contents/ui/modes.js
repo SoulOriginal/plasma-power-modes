@@ -6,7 +6,10 @@
 
 // Fan modes inside Max, as ecomode-max takes them. The value ends up in a
 // shell command line, so anything else falls back to the firmware's curve.
-var FAN_MODES = ["auto", "max", "boost"]
+var FAN_MODES = ["auto", "max", "boost", "early"]
+// The temperature-led fan modes, as ecomode-max's BOOST_MODES: full speed
+// at or above the first, automatic again after 3 minutes at or below the second.
+var BOOST_TEMPS = { boost: [85, 65], early: [75, 60] }
 var LEVELS = ["gentle", "deep", "deepest"]
 
 // Shell commands taking the machine from one mode to another, in order.
@@ -122,7 +125,8 @@ function compactLabel(st, hasError) {
         if (m.state === "paused")
             res = { text: "MAX ⏸", color: "max", dim: true }
         else
-            res = { text: m.fans === "max" ? "MAX·F" : m.fans === "boost" ? "MAX·B" : "MAX",
+            res = { text: m.fans === "max" ? "MAX·F" : m.fans === "boost" ? "MAX·B"
+                          : m.fans === "early" ? "MAX·B+" : "MAX",
                     color: "max", dim: false }
     }
     if (hasError) res.color = "error"
@@ -307,6 +311,20 @@ function fanDriverWarning(st) {
     return "This kernel's hp-wmi driver can stop the fans for up to 2 minutes " +
            "after every power-profile change (KDE slider, Follow and Sync here " +
            "too), also under load. Max is off for that reason."
+}
+
+// What Boost and Early do with the fans, for the popup; "" for other modes.
+// autoWritable: the board takes "automatic" back at once (fans.auto_writable);
+// elsewhere Max falls silent while the controller takes the fans back.
+function boostHint(fans, autoWritable) {
+    var t = BOOST_TEMPS[fans]
+    if (!t) return ""
+    var s = "Full speed from " + t[0] + " °C" +
+            (fans === "early" ? ", before the CPU gets hot, for long heavy jobs" : "")
+    return autoWritable
+        ? s + "; automatic again after 3 minutes at or below " + t[1] + " °C."
+        : s + "; after 3 minutes at or below " + t[1] + " °C, Max pauses about " +
+          "2 minutes while the fans hand back to automatic."
 }
 
 // The hint under the settings' ceiling spin box.

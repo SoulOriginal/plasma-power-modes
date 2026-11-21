@@ -330,7 +330,7 @@ Item {
                 // pause while the controller takes the fans back.
                 Segments {
                     options: [{ id: "auto", text: "Auto" }, { id: "max", text: "Max" },
-                              { id: "boost", text: "Boost" }]
+                              { id: "boost", text: "Boost" }, { id: "early", text: "Early" }]
                     current: full.fansShown
                     allowed: !root.busy && full.fans.available === true
                     isEnabled: function(id) { return id === "auto" || full.fans.full_speed_ok !== false }
@@ -342,7 +342,7 @@ Item {
                     font: Kirigami.Theme.smallFont
                     opacity: 0.7
                     text: full.fans.full_speed_ok === false && full.fans.full_speed_blocked
-                        ? "The firmware's own fan curve. Max and Boost are off: "
+                        ? "The firmware's own fan curve. Max, Boost and Early are off: "
                           + full.fans.full_speed_blocked + "."
                         : full.fansShown === "max"
                         ? (full.fans.auto_writable === true
@@ -350,13 +350,8 @@ Item {
                              + "ends, pauses or you switch."
                            : "Full speed. Back to automatic about 2 minutes after Max ends "
                              + "or you switch.")
-                        : full.fansShown === "boost"
-                        ? (full.fans.auto_writable === true
-                           ? "Full speed from 85 °C; automatic again after 3 minutes "
-                             + "below 65 °C."
-                           : "Full speed from 85 °C; after 3 minutes below 65 °C, Max pauses "
-                             + "about 2 minutes while the fans hand back to automatic.")
-                        : "The firmware's own fan curve."
+                        : Modes.boostHint(full.fansShown, full.fans.auto_writable === true)
+                          || "The firmware's own fan curve."
                 }
 
                 // 8A17 (OMEN 17-ck1xxx): measured, see docs/8A17-measurements.md.

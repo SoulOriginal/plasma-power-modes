@@ -166,9 +166,14 @@ Kirigami.FormLayout {
             onToggled: if (checked) fansGroup.value = "max"
         }
         RadioButton {
-            text: "Boost: full speed from 85 °C until 3 minutes below 65 °C"
+            text: "Boost: full speed from 85 °C until 3 minutes at or below 65 °C"
             checked: page.fansShown === "boost"
             onToggled: if (checked) fansGroup.value = "boost"
+        }
+        RadioButton {
+            text: "Early: full speed from 75 °C until 3 minutes at or below 60 °C, for long heavy jobs"
+            checked: page.fansShown === "early"
+            onToggled: if (checked) fansGroup.value = "early"
         }
     }
 

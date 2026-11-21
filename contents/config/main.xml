@@ -19,7 +19,7 @@
       <default>10</default>
     </entry>
     <entry name="fansMode" type="String">
-      <label>Fans while Max is on: auto, max or boost (empty: the legacy fansMax decides)</label>
+      <label>Fans while Max is on: auto, max, boost or early (empty: the legacy fansMax decides)</label>
       <default></default>
     </entry>
     <entry name="fansMax" type="Bool">

@@ -157,8 +157,13 @@ keeps reporting 130 W. Max holds the performance profile and rewrites it
 every 30 s. It pauses on battery, ends when you pick another profile by hand,
 and ends at logout.
 
-Fans inside Max can stay automatic, run at full speed, or go to full speed
-from 85 °C until three minutes below 65 °C. Full speed only returns to
+Fans inside Max can stay automatic, run at full speed, or follow the CPU's
+temperature: Boost goes to full speed from 85 °C until three minutes at or
+below 65 °C, Early from 75 °C until three minutes at or below 60 °C. Early
+is for long heavy jobs: on this laptop the CPU under sustained load is held
+by temperature (96–97 °C), not by its power limits, and with the fans at
+full speed it held 116 W. Early's own gain has not been measured yet.
+Full speed only returns to
 automatic about 2 minutes after the last profile write: on this board the
 `hp-wmi` request for "automatic" stops the fans instead, so the widget never
 sends it and waits for the controller's own timeout. Other boards take that
@@ -438,6 +443,9 @@ and a minute of CPU load with the watts sampler on, as
 
 ### Unreleased
 
+* **Early** fan mode in Max: full speed from 75 °C until three minutes at
+  or below 60 °C, for long heavy jobs (Boost stays at 85 / 65 °C). The
+  panel shows `MAX·B+`.
 * **Eco on AMD**: where the CPU offers no power limit to write, Deep and
   Deepest cap the clock through amd-pstate. A ceiling the kernel lowers with
   boost off counts as applied, and Normal restores the full boost clock.

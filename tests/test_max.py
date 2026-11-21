@@ -729,6 +729,45 @@ never_auto(hw)
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
+# 14b. early: boost's rules with lower thresholds, for sustained load
+# ---------------------------------------------------------------------------
+print("\n\033[1m14b. early boost\033[0m")
+check("early is a fan mode", "early" in mx.FANS_MODES)
+check("early starts lower and hands back cooler than boost",
+      mx.BOOST_MODES["early"][0] < mx.BOOST_MODES["boost"][0]
+      and mx.BOOST_MODES["early"][1] < mx.BOOST_MODES["boost"][1], mx.BOOST_MODES)
+for fans, temp, runs_up in (("early", 74, False), ("early", 75, True), ("boost", 75, False)):
+    k, hw, ppd, store, clock = make(fans=fans)
+    k.start(pid=1)
+    hw.writes.clear()
+    poll(k, hw, temp)
+    check(f"{fans} at {temp} °C: {'full speed' if runs_up else 'fans left alone'}",
+          (("pwm", "0") in hw.writes) is runs_up and
+          store.state["fans_state"] == ("max" if runs_up else "auto"), (hw.writes, store.state))
+
+k, hw, ppd, store, clock = make(fans="early")
+k.start(pid=1)                    # 1000
+clock.now = 1005
+poll(k, hw, 80)
+hold_temp(k, hw, clock, 62, until=1300)
+check("early: 62 °C is not cool yet (hands back at or below 60)",
+      store.state["state"] == "active" and store.state["fans_state"] == "max", store.state)
+hold_temp(k, hw, clock, 60, until=1490)     # cool since 1305
+check("early: 180 s at 60 °C hands back as boost does (Victus-S: a quiet pause)",
+      store.state["state"] == "paused" and store.state["pause_reason"] == "fans settling",
+      store.state)
+
+k, hw, ppd, store, clock = make(fans="early", can_auto=True)
+k.start(pid=1)
+clock.now = 1005
+poll(k, hw, 76)
+hold_temp(k, hw, clock, 58, until=1200)
+check("early, automatic writable (8A17): back to 2 after the cool spell",
+      pwm_writes(hw)[-1] == ("pwm", "2") and store.state["fans_state"] == "auto",
+      (hw.writes, store.state))
+
+
+# ---------------------------------------------------------------------------
 # 15b. fan stall guard: fans at 0 rpm on a hot package end Max
 # ---------------------------------------------------------------------------
 print("\n\033[1m15b. fan stall guard\033[0m")
@@ -1078,6 +1117,22 @@ pwm_file = hp_hwmon("2")
 code, res = capture(mx.cmd_fans, cli_args(mode="max"))
 check("...and `fans max` by hand is refused, nothing written",
       code == 1 and "every 90 s" in res["reason"] and pwm_file.read_text() == "2", res)
+reset()
+
+temp_run()
+rec = stub_env()
+code, res = capture(mx.cmd_on, cli_args(fans="early"))
+argv = started(rec)
+check("on --fans early starts the keeper with early", code == 0 and argv
+      and argv[argv.index("--fans") + 1] == "early", (res, rec.calls))
+reset()
+
+temp_run()
+rec = stub_env()
+eco.fans_controllable = lambda: False
+code, res = capture(mx.cmd_on, cli_args(fans="early"))
+check("early without hp fan control is refused like boost",
+      code == 1 and "fan" in res["reason"] and started(rec) == [], (res, rec.calls))
 reset()
 
 temp_run()

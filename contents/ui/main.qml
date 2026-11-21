@@ -30,7 +30,7 @@ PlasmoidItem {
     readonly property int maxPct: Plasmoid.configuration.maxPct || 40
     readonly property string level: Plasmoid.configuration.level || "gentle"
     readonly property int pollSeconds: Plasmoid.configuration.pollSeconds || 10
-    // Fans inside Max: "auto", "max" or "boost". Until one is picked, the
+    // Fans inside Max: "auto", "max", "boost" or "early". Until one is picked, the
     // old fansMax switch still decides.
     readonly property string fansMode: Plasmoid.configuration.fansMode
         || (Plasmoid.configuration.fansMax === true ? "max" : "auto")

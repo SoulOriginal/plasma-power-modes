@@ -109,12 +109,21 @@ HOLD_APP_ID = "io.github.souloriginal.powermodes"
 #    start when an earlier session left them running.
 FANS_MAX = "0"
 FANS_AUTO = "2"            # written only where SysfsHw.can_auto says so
-FANS_MODES = ("auto", "max", "boost")
+FANS_MODES = ("auto", "max", "boost", "early")
 VICTUS_S_BOARDS = eco.VICTUS_S_BOARDS
 FAN_RELEASE_SECS = 125     # Victus-S: the EC drops user fan state 120 s after the last 0x10
 BOOST_ON_C = 85            # boost: full speed at or above this package temperature
 BOOST_OFF_C = 65           # ...and hands back once it stays at or below this
 BOOST_COOL_SECS = 180      # ...for this long
+# early: boost's rules from lower temperatures, for sustained load. On the
+# 16-wf0 the CPU is held by temperature, not by its power limits, and the
+# fans are what moves it (about 80 W with automatic fans, 116 W at full
+# speed): full speed before the package gets hot keeps it there, and the
+# lower hand-back point keeps it from going up and down under a long job.
+EARLY_ON_C = 75
+EARLY_OFF_C = 60
+# The temperature-led fan modes: (full speed at or above, hand back at or below).
+BOOST_MODES = {"boost": (BOOST_ON_C, BOOST_OFF_C), "early": (EARLY_ON_C, EARLY_OFF_C)}
 TEMP_POLL_SECS = 5         # how often the temperature is checked (boost, stall guard)
 # The stall guard: every fan reading 0 rpm while the package is at
 # FAN_STALL_C or more, FAN_STALL_POLLS polls in a row, ends Max with the fans
@@ -341,7 +350,7 @@ class Keeper:
         if not self.paused:
             if self.can_auto:
                 self._fans_back(force=True)
-                if self.fans == "boost":
+                if self.fans in BOOST_MODES:
                     # Starts over from the temperature once back.
                     self.fans_hot = False
                     self.cool_since = None
@@ -367,11 +376,12 @@ class Keeper:
         """Boost: cmd_run hands in the package temperature every
         TEMP_POLL_SECS. Nothing is decided without a reading, nor on battery,
         where nothing is sent to the EC anyway."""
-        if (self.fans != "boost" or not self.running or temp_c is None
+        if (self.fans not in BOOST_MODES or not self.running or temp_c is None
                 or self.state.get("pause_reason") == "battery"):
             return
+        on_c, off_c = BOOST_MODES[self.fans]
         if self.settle_until is not None:
-            if temp_c >= BOOST_ON_C:
+            if temp_c >= on_c:
                 # Hot again before the EC took the fans back: they are still
                 # at full speed, so keep them there and resume at once.
                 self.settle_until = None
@@ -380,7 +390,7 @@ class Keeper:
             return
         if not self.fans_hot:
             # Nothing is run up for a session that has already ended.
-            if temp_c >= BOOST_ON_C and not self._logged_out():
+            if temp_c >= on_c and not self._logged_out():
                 self.fans_hot = True
                 self.cool_since = None
                 ok, err = self._write_pwm(FANS_MAX)
@@ -390,7 +400,7 @@ class Keeper:
                                       last_error=f"pwm1_enable: {err}")
                 self._save()
             return
-        if temp_c > BOOST_OFF_C:
+        if temp_c > off_c:
             self.cool_since = None
             return
         if self.cool_since is None:
@@ -1107,7 +1117,7 @@ def cmd_on(args):
     supported, why = eco.max_support()
     if not supported:
         return fail(args, why)
-    if args.fans in ("max", "boost") and not eco.fans_controllable():
+    if args.fans != "auto" and not eco.fans_controllable():
         return fail(args, "no hp fan control (hwmon 'hp' with pwm1_enable)")
     # Also checked by max_support; repeated here so that no path into the
     # keep-alive depends on one check alone: on such a driver its 0x10 holds
@@ -1309,7 +1319,7 @@ def cmd_run(args):
     if not 0 <= args.settle <= FAN_RELEASE_SECS:
         return 2
     hwmon = eco.find_hp_hwmon()
-    if args.fans in ("max", "boost") and hwmon is None:
+    if args.fans != "auto" and hwmon is None:
         now = int(time.time())
         FileStore().save_last({
             "ended_at": now, "reason": "unsupported: no hp fan control",
@@ -1483,7 +1493,8 @@ def build_parser():
     p_on = sub.add_parser("on", help="start Max (ends on logout or reboot)")
     p_on.add_argument("--fans", choices=FANS_MODES, default="auto",
                       help="auto: the firmware's curve; max: full speed; "
-                           f"boost: full speed from {BOOST_ON_C} C")
+                           f"boost: full speed from {BOOST_ON_C} C; "
+                           f"early: full speed from {EARLY_ON_C} C")
     p_on.add_argument("--gpu-boost", action="store_true", dest="gpu_boost",
                       help="also run nvidia-powerd (Dynamic Boost) while Max is on")
     p_on.set_defaults(func=cmd_on)

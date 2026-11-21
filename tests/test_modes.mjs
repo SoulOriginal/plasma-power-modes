@@ -289,6 +289,19 @@ t("fan driver warning: only where the driver zeroes the fan targets", () => {
     assert.equal(m.fanDriverWarning({ fans: { zeroes_fans: false } }), "")
     assert.equal(m.fanDriverWarning({}), "")
 })
+t("fans early: passed through, and labelled on the panel", () => {
+    assert.deepEqual(m.commandsFor("normal", "max", { ...o, fans: "early" }),
+                     ["pkexec /usr/local/bin/ecomode-max --json on --fans early"])
+    assert.equal(m.compactLabel({ mode: "max", max: { state: "active", fans: "early" } }, false).text,
+                 "MAX·B+")
+})
+t("boost hints: thresholds per mode, hand-back per board", () => {
+    assert.match(m.boostHint("early", true), /75 °C.*60 °C/)
+    assert.match(m.boostHint("boost", true), /85 °C.*65 °C/)
+    assert.match(m.boostHint("early", false), /Max pauses about 2 minutes/)
+    assert.equal(m.boostHint("max", true), "")
+    assert.equal(m.boostHint("auto", false), "")
+})
 t("level text: Intel names the power limits", () => assert.match(m.levelText("deep", 40, "rapl"), /25 W sustained/))
 t("level text: AMD deep is a clock ceiling, no watts promised", () => {
     const s = m.levelText("deep", 40, "freq")
