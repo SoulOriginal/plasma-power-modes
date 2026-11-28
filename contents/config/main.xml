@@ -62,5 +62,13 @@
       <label>Run NVIDIA Dynamic Boost (nvidia-powerd) while Max is on</label>
       <default>true</default>
     </entry>
+    <entry name="openSections" type="String">
+      <label>Popup sections left open, comma separated</label>
+      <default>battery</default>
+    </entry>
+    <entry name="chargeRange" type="Int">
+      <label>Battery chart range in hours: 24 or 168</label>
+      <default>24</default>
+    </entry>
   </group>
 </kcfg>

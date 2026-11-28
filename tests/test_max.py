@@ -3160,5 +3160,222 @@ check("no hp fan control: refused", code == 1, res)
 reset()
 
 # ---------------------------------------------------------------------------
+print("\n\033[1m47. sampler: temperature and the GPU wake log\033[0m")
+# ---------------------------------------------------------------------------
+
+temp_run()
+ORIG47 = (eco.gpu_runtime, eco.gpu_holders, eco.gpu_query, eco.flatpak_app,
+          eco.pkg_temp_c, eco.GPU_LOG, eco.RAPL, eco.battery_draw_w, eco.cpu_limit_now)
+eco.GPU_LOG = str(TMP / "run" / "gpu-wakes")
+g47 = {"status": "suspended", "holders": []}
+RUNS47 = []
+
+
+def read_log():
+    if not os.path.exists(eco.GPU_LOG):
+        return []
+    return [json.loads(ln) for ln in open(eco.GPU_LOG)]
+
+
+eco.gpu_runtime = lambda: {"status": g47["status"], "suspended_ms": 1, "active_ms": 1}
+eco.gpu_holders = lambda exclude=(): [dict({"awake": True, "follower": False}, **h)
+                                      for h in g47["holders"]]
+eco.gpu_query = lambda: (RUNS47.append("nvidia-smi") or {"power_w": 1.0})
+eco.flatpak_app = lambda pid: "org.mozilla.firefox" if pid == 4242 else None
+eco.pkg_temp_c = lambda: 66
+clk = [1000.0]
+T0, T1, T3 = 1790000000, 1790000100, 1790000300
+now47 = [T0]
+w47 = mx.GpuWatch(clock=lambda: clk[0], scan_secs=30, wall=lambda: now47[0])
+w47.reading()
+check("no nvidia-smi while asleep", not RUNS47, RUNS47)
+now47[0] = T1
+g47["status"] = "active"
+g47["holders"] = [{"pid": 4242, "name": "firefox"}]
+w47.reading()
+lines = read_log()
+check("first round logs a start line", lines[0] == {"t": T0, "awake": False, "start": True}, lines)
+check("wake logs holders by pid and name, no app id", lines[1] == {"t": T1, "awake": True,
+      "holders": [{"pid": 4242, "name": "firefox"}]}, lines)
+clk[0] += 31
+w47.reading()
+check("same holders again: no line", len(read_log()) == 2, read_log())
+g47["holders"] = [{"pid": 5000, "name": "blender"}]
+clk[0] += 10
+w47.reading()
+check("no rescan before 30 s: still no line", len(read_log()) == 2, read_log())
+clk[0] += 25
+now47[0] = T1 + 60
+w47.reading()
+lines = read_log()
+check("holder set change on rescan: a line", len(lines) == 3
+      and lines[2]["holders"] == [{"pid": 5000, "name": "blender"}], lines)
+g47["status"] = "suspended"
+now47[0] = T3
+asked = len(RUNS47)
+w47.reading()
+lines = read_log()
+check("sleep logs awake false without holders", lines[3] == {"t": T3, "awake": False}, lines)
+check("asleep again: still one line each", len(read_log()) == 4)
+check("no nvidia-smi on the round that finds it asleep", len(RUNS47) == asked)
+
+# a display-only holder is not a keeper: awake, but nothing to name
+g47["status"] = "active"
+g47["holders"] = [{"pid": 9, "name": "Xwayland", "awake": False}]
+now47[0] = T3 + 10
+w47.reading()
+last = read_log()[-1]
+check("awake with no keeper: the flag flips, holders empty",
+      last == {"t": T3 + 10, "awake": True, "holders": []}, last)
+
+# a hostile name goes through json.dumps, and the sampler reads no app id
+looked = []
+eco.flatpak_app = lambda pid: looked.append(pid) or "x" * 300
+g47["holders"] = [{"pid": 77, "name": 'ev"il\n'}]
+clk[0] += 40
+now47[0] += 10
+w47.reading()
+last = read_log()[-1]
+check("a hostile name is stored as data, and no /.flatpak-info is read as root",
+      last["holders"] == [{"pid": 77, "name": 'ev"il\n'}] and not looked, (last, looked))
+
+# many keepers: capped at 16 by name, the rest counted
+g47["status"] = "active"
+g47["holders"] = [{"pid": 1000 + i, "name": f"p{i:02d}"} for i in range(40)]
+eco.flatpak_app = lambda pid: None
+clk[0] += 40
+now47[0] += 10
+w47.reading()
+last = read_log()[-1]
+check("40 keepers: 16 holders by name and more: 24",
+      len(last["holders"]) == 16 and last["more"] == 24
+      and last["holders"][0]["name"] == "p00", last)
+
+# a failing append never ends the round
+real_append = eco.gpu_log_append
+
+
+def boom(rec, now):
+    raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
+
+
+eco.gpu_log_append = boom
+g47["status"] = "suspended"
+try:
+    r = w47.reading()
+    ok = r == {"state": "suspended"}
+except Exception as e:
+    ok = False
+eco.gpu_log_append = real_append
+check("an append that raises does not propagate out of reading()", ok)
+
+# the record carries the temperature
+rapl = TMP / "rapl"
+rapl.mkdir()
+(rapl / "energy_uj").write_text("1000000")
+eco.RAPL = str(rapl)
+eco.battery_draw_w = lambda: None
+eco.cpu_limit_now = lambda: ["PL1"]
+meter = mx.WattMeter(range_uj=262143328850, max_gap=9)
+mx.watts_entry(meter, 3, 100.0, 1790000000.0, w47)
+(rapl / "energy_uj").write_text("106000000")
+entry = mx.watts_entry(meter, 3, 103.0, 1790000003.0, w47)
+check("record carries temp_c", entry["temp_c"] == 66, entry)
+eco.pkg_temp_c = lambda: None
+(rapl / "energy_uj").write_text("112000000")
+entry = mx.watts_entry(meter, 3, 106.0, 1790000006.0, w47)
+check("no temperature: null", entry["temp_c"] is None, entry)
+(eco.gpu_runtime, eco.gpu_holders, eco.gpu_query, eco.flatpak_app,
+ eco.pkg_temp_c, eco.GPU_LOG, eco.RAPL, eco.battery_draw_w, eco.cpu_limit_now) = ORIG47
+reset()
+
+# ---------------------------------------------------------------------------
+print("\n\033[1m48. wake log: suspend gaps and the sampler's stop\033[0m")
+# ---------------------------------------------------------------------------
+temp_run()
+ORIG48 = (eco.gpu_runtime, eco.gpu_holders, eco.gpu_query, eco.GPU_LOG)
+eco.GPU_LOG = str(TMP / "run" / "gpu-wakes")
+g48 = {"status": "active", "holders": [{"pid": 4242, "name": "telegram"}]}
+eco.gpu_runtime = lambda: {"status": g48["status"], "suspended_ms": 1, "active_ms": 1}
+eco.gpu_holders = lambda exclude=(): [dict({"awake": True, "follower": False}, **h)
+                                      for h in g48["holders"]]
+eco.gpu_query = lambda: {"power_w": 3.0}
+mono, wall = [500.0], [1790000000.0]
+w48 = mx.GpuWatch(clock=lambda: mono[0], scan_secs=30, wall=lambda: wall[0], interval=3)
+w48.reading()
+for _ in range(3):
+    mono[0] += 3
+    wall[0] += 3
+    w48.reading()
+check("awake and held: one start line", [ln.get("awake") for ln in read_log()] == [True], read_log())
+last_round = int(wall[0])
+# The laptop sleeps 8 h holding the card; monotonic time stands still.
+mono[0] += 3
+wall[0] += 8 * 3600
+w48.reading()
+lines = read_log()
+check("after a suspend: a gap line at the last round before it",
+      lines[1] == {"t": last_round, "awake": False, "gap": True}, lines)
+check("... then the holder again at the new time (rescanned at once)",
+      len(lines) == 3 and lines[2]["awake"] is True and lines[2]["t"] == int(wall[0])
+      and lines[2]["holders"] == [{"pid": 4242, "name": "telegram"}], lines)
+mono[0] += 3
+wall[0] += 3
+w48.reading()
+check("an on-time round after it: nothing", len(read_log()) == 3, read_log())
+# Asleep over a gap: nothing to end.
+g48["status"] = "suspended"
+mono[0] += 3
+wall[0] += 3
+w48.reading()
+n = len(read_log())
+wall[0] += 3600
+w48.reading()
+check("asleep across a gap: no gap line", len(read_log()) == n, read_log())
+# The sampler stops while the card is awake: a stop line ends the period.
+g48["status"] = "active"
+mono[0] += 3
+wall[0] += 3
+w48.reading()
+mono[0] += 3
+wall[0] += 3
+w48.stop()
+last = read_log()[-1]
+check("stop while awake: a stop line", last == {"t": int(wall[0]), "awake": False, "stop": True}, last)
+n = len(read_log())
+w48.stop()
+check("stop again, or asleep: no line", len(read_log()) == n, read_log())
+w0 = mx.GpuWatch(clock=lambda: mono[0], wall=lambda: wall[0], interval=3)
+w0.stop()
+check("stop before anything was logged: no line", len(read_log()) == n, read_log())
+(eco.gpu_runtime, eco.gpu_holders, eco.gpu_query, eco.GPU_LOG) = ORIG48
+reset()
+
+
+class StopSpy:
+    made = []
+
+    def __init__(self, **kw):
+        self.kw, self.stopped = kw, 0
+        StopSpy.made.append(self)
+
+    def reading(self):
+        return {"state": "suspended"}
+
+    def stop(self):
+        self.stopped += 1
+
+
+real_gw, real_dgpu = mx.GpuWatch, eco.DGPU
+temp_run()
+mx.GpuWatch, eco.DGPU = StopSpy, str(TMP)
+code, rounds, asked = run_sampler("active", "closing")
+mx.GpuWatch, eco.DGPU = real_gw, real_dgpu
+check("the sampler's end writes the wake log's stop line, with its interval",
+      code == 0 and len(StopSpy.made) == 1 and StopSpy.made[0].stopped == 1
+      and StopSpy.made[0].kw.get("interval") == 3, (code, [vars(x) for x in StopSpy.made]))
+reset()
+
+# ---------------------------------------------------------------------------
 print(f"\n\033[1m{PASS} passed, {FAIL} failed\033[0m")
 sys.exit(1 if FAIL else 0)

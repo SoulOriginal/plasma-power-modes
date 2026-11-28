@@ -17,6 +17,8 @@ Kirigami.FormLayout {
     // dialog has somewhere to put it.
     property string cfg_lastMode
     property string cfg_cpuEco
+    property string cfg_openSections
+    property int cfg_chargeRange
     // Legacy, replaced by fansMode: it still decides until a fan mode is
     // picked (main.qml), and the dialog needs somewhere to put it.
     property bool cfg_fansMax
@@ -26,6 +28,24 @@ Kirigami.FormLayout {
     property alias cfg_followProfile: followBox.checked
     property alias cfg_syncProfile: syncBox.checked
     property alias cfg_gpuBoost: gpuBoostBox.checked
+    // Plasma also hands every key's default (cfg_<key>Default): a home for
+    // each, so opening the dialog warns about nothing.
+    property string cfg_levelDefault
+    property int cfg_maxPctDefault
+    property int cfg_pollSecondsDefault
+    property string cfg_fansModeDefault
+    property bool cfg_fansMaxDefault
+    property string cfg_middleClickDefault
+    property string cfg_lastModeDefault
+    property bool cfg_showWattsDefault
+    property int cfg_wattsSecondsDefault
+    property bool cfg_wattsGpuDefault
+    property bool cfg_followProfileDefault
+    property bool cfg_syncProfileDefault
+    property string cfg_cpuEcoDefault
+    property bool cfg_gpuBoostDefault
+    property string cfg_openSectionsDefault
+    property int cfg_chargeRangeDefault
 
     // The fan mode the widget runs with, as main.qml works it out.
     readonly property string fansShown: fansGroup.value || (cfg_fansMax ? "max" : "auto")
@@ -234,8 +254,9 @@ Kirigami.FormLayout {
 
     CheckBox {
         id: showWattsBox
+        objectName: "showWattsBox"
         Kirigami.FormData.label: "Watts:"
-        text: "Show CPU power in the panel"
+        text: "Show watts"
     }
 
     CheckBox {

@@ -117,17 +117,17 @@ function followTarget(profile, st) {
 // What the panel shows. `color` is a key the QML maps to a real colour.
 function compactLabel(st, hasError) {
     var mode = st.mode || (st.on === true ? "eco" : "normal")
-    var res = { text: "off", color: "off", dim: false }
+    var res = { text: "Normal", mode: "normal", color: "off", dim: false }
     if (mode === "eco") {
-        res = { text: "ECO", color: "eco", dim: false }
+        res = { text: "Eco", mode: "eco", color: "eco", dim: false }
     } else if (mode === "max") {
         var m = st.max || {}
         if (m.state === "paused")
-            res = { text: "MAX ⏸", color: "max", dim: true }
+            res = { text: "Max ⏸", mode: "max", color: "max", dim: true }
         else
-            res = { text: m.fans === "max" ? "MAX·F" : m.fans === "boost" ? "MAX·B"
-                          : m.fans === "early" ? "MAX·B+" : "MAX",
-                    color: "max", dim: false }
+            res = { text: m.fans === "max" ? "Max·F" : m.fans === "boost" ? "Max·B"
+                          : m.fans === "early" ? "Max·B+" : "Max",
+                    mode: "max", color: "max", dim: false }
     }
     if (hasError) res.color = "error"
     return res
@@ -185,7 +185,7 @@ function wattsFresh(entry, nowSec) {
 }
 
 function formatWatts(w) {
-    return Math.round(w) + "W"
+    return Math.round(w) + " W"
 }
 
 // The GPU's draw from a fresh sampler record, or null: the sampler reads it
@@ -198,17 +198,17 @@ function gpuWatts(entry, nowSec) {
 }
 
 // The panel label with watts on: the number replaces the mode text, the
-// dot's colour still tells the mode, and "—" stands in for a missing reading.
-// With withGpu, an awake and busy dGPU adds its draw: "21·19W".
+// glyph still tells the mode, and "—" stands in for a missing reading.
+// With withGpu, an awake and busy dGPU adds its draw: "21 W · 19 W".
 function withWatts(label, showWatts, entry, nowSec, withGpu) {
     if (!showWatts) return label
     var text = "—"
     if (wattsFresh(entry, nowSec)) {
         var gpu = withGpu ? gpuWatts(entry, nowSec) : null
         text = gpu === null ? formatWatts(entry.cpu_w)
-                            : Math.round(entry.cpu_w) + "·" + formatWatts(gpu)
+                            : formatWatts(entry.cpu_w) + " \u00b7 " + formatWatts(gpu)
     }
-    return { text: text, color: label.color, dim: label.dim }
+    return { text: text, mode: label.mode, color: label.color, dim: label.dim }
 }
 
 // ── Popup text ─────────────────────────────────────────────────────────────
@@ -233,6 +233,151 @@ function cpuLimitText(limits) {
     if (limits === null || limits === undefined) return null
     if (!limits.length) return "nothing, running free"
     return limits.map(function(l) { return CPU_LIMIT_WORDS[l] || l }).join(", ")
+}
+
+// Popup chart and hero colours: [dark, light].
+var PALETTE = {
+    cpu: ["#3987e5", "#2a78d6"], gpu: ["#d55181", "#b8406f"],
+    charging: ["#199e70", "#14855c"], battery: ["#d95926", "#c2501f"],
+    held: ["#4a5259", "#b9c0c7"], eco: ["#3cb878", "#17784a"],
+    normal: ["#9aa5b1", "#5d6b78"], max: ["#f5a524", "#a35300"]
+}
+
+function palette(dark) {
+    var out = {}
+    for (var k in PALETTE) out[k] = PALETTE[k][dark ? 0 : 1]
+    return out
+}
+
+// The last RING_SECS of sampler records, kept for the watts chart.
+var RING_SECS = 600
+
+// A new ring with rec appended. A null rec, one without a numeric `at`, and
+// one not newer than the last entry (the same record read twice) are ignored.
+function ringPush(ring, rec, spanSec) {
+    var out = ring ? ring.slice() : []
+    if (!rec || typeof rec.at !== "number") return out
+    if (out.length && rec.at <= out[out.length - 1].at) return out
+    out.push(rec)
+    var from = rec.at - spanSec
+    return out.filter(function(e) { return e.at >= from })
+}
+
+// The ring's records from the last spanSec before now. The ring is trimmed
+// against its own newest record, so once the sampler stops (or the laptop
+// sleeps) an old ring would still pass for "the last 10 min"; this does not.
+function ringWindow(ring, now, spanSec) {
+    if (typeof now !== "number" || !isFinite(now)) return []
+    var from = now - spanSec
+    return (ring || []).filter(function(e) { return e && typeof e.at === "number" && e.at >= from })
+}
+
+// Lowest and highest CPU watts in the ring and the share of samples at the
+// PL1 limit (null without PL1); null for an empty ring.
+function ringStats(ring, pl1) {
+    var w = (ring || []).filter(function(e) { return typeof e.cpu_w === "number" })
+    if (!w.length) return null
+    var lo = Infinity, hi = -Infinity, at = 0
+    w.forEach(function(e) {
+        lo = Math.min(lo, e.cpu_w); hi = Math.max(hi, e.cpu_w)
+        if (typeof pl1 === "number" && e.cpu_w >= pl1 - 1.5) at++
+    })
+    return {
+        lo: Math.round(lo), hi: Math.round(hi), n: w.length,
+        atLimitPct: typeof pl1 === "number" ? Math.round(100 * at / w.length) : null
+    }
+}
+
+// [[t, value or null]] for one chart line; null is a gap (GPU asleep,
+// old sampler without temperatures).
+function ringSeries(ring, key) {
+    return (ring || []).map(function(e) {
+        var v = null
+        if (key === "cpu") v = e.cpu_w
+        else if (key === "temp") v = e.temp_c
+        else if (key === "gpu" && e.gpu && e.gpu.state === "active")
+            v = e.gpu.power_w
+        return [e.at, typeof v === "number" ? v : null]
+    })
+}
+
+function num(v) { return typeof v === "number" ? v : null }
+
+// The CPU chart's axis: Intel up to PL2, otherwise a round number above the
+// recent peak.
+function cpuScale(cpu, cpuEco, peak) {
+    var c = cpu || {}
+    var pl1 = num(c.eff_pl1_w) !== null ? c.eff_pl1_w : num(c.pl1_w)
+    var pl2 = num(c.eff_pl2_w) !== null ? c.eff_pl2_w : num(c.pl2_w)
+    if (cpuEco === "freq" || pl1 === null || pl2 === null) {
+        var max = Math.ceil(Math.max(peak || 0, 20) * 1.2 / 10) * 10
+        return { max: max, pl1: null, pl2: null, end: max + " W" }
+    }
+    return { max: pl2, pl1: pl1, pl2: pl2, end: pl1 < pl2 ? "PL2 " + pl2 + " W" : pl2 + " W" }
+}
+
+// The dGPU chart's axis: 131 W with Dynamic Boost, the base limit marked.
+function gpuScale(reading) {
+    var base = reading && num(reading.limit_w) !== null ? reading.limit_w : 80
+    return { max: Math.max(131, base), base: base, end: "of 131 W" }
+}
+
+// Why the CPU draws what it draws, for the hero line.
+function cpuCause(limits, st, tempC) {
+    st = st || {}
+    if (st.max && st.max.state === "paused") {
+        var why = st.max.pause_reason
+        return { text: why === "battery" ? "Paused on battery"
+                     : why === "fans settling" ? "Paused while the fans settle" : "Paused",
+                 strong: false }
+    }
+    if (limits === null || limits === undefined) return { text: "", strong: false }
+    var heat = ["thermal", "PROCHOT", "avg thermal", "VR thermal"]
+    if (limits.some(function(l) { return heat.indexOf(l) >= 0 }))
+        return { text: isFinite(tempC) && typeof tempC === "number"
+            ? "Held by heat, " + Math.round(tempC) + " °C" : "Held by heat", strong: true }
+    var c = st.cpu || {}
+    var which = limits.indexOf("PL1") >= 0 ? "PL1" : limits.indexOf("PL2") >= 0 ? "PL2" : ""
+    if (which) {
+        var w = which === "PL1"
+            ? (num(c.eff_pl1_w) !== null ? c.eff_pl1_w : num(c.pl1_w))
+            : (num(c.eff_pl2_w) !== null ? c.eff_pl2_w : num(c.pl2_w))
+        return { text: w !== null ? "At the " + w + " W limit" : "At the power limit", strong: true }
+    }
+    if (limits.length)
+        return { text: "Held by " + (CPU_LIMIT_WORDS[limits[0]] || limits[0]), strong: true }
+    return { text: "Running free", strong: false }
+}
+
+// Why the dGPU is awake, for the hero line.
+function gpuCause(dgpu) {
+    if (!dgpu || dgpu.runtime_status !== "active") return "Nothing holds it"
+    var names = keepers(dgpu.holders).map(function(h) { return h.name }).sort()
+    if (!names.length) return "Nothing holds it"
+    return "For " + joinNames(names)
+}
+
+// "a", "a and b", "a, b and c".
+function joinNames(names) {
+    if (names.length < 2) return names.join("")
+    return names.slice(0, -1).join(", ") + " and " + names[names.length - 1]
+}
+
+// The holders that keep the dGPU awake: awake and not just following (keeps_awake).
+function keepers(holders) {
+    return (holders || []).filter(function(h) { return h && h.awake && !h.follower })
+}
+
+function heroBatteryLine(onAc, batteryW, minutesLeft) {
+    if (onAc || typeof batteryW !== "number" || !isFinite(batteryW)) return ""
+    var s = "Whole laptop " + Math.round(batteryW) + " W from the battery"
+    var left = minutesText(minutesLeft)
+    return left ? s + ", " + left + " left" : s
+}
+
+function chartLegendGpu(lastRec) {
+    var g = lastRec && lastRec.gpu
+    return g && g.state === "active" ? "GPU" : "GPU asleep, no reading"
 }
 
 // Share of the uptime the dGPU spent powered down, e.g. "asleep 2 % of the time".
@@ -549,6 +694,7 @@ function chargeSleeps(points) {
 }
 
 function sleepDuration(secs) {
+    if (secs > 0 && secs < 30) return "<1 min"
     var m = Math.round(secs / 60), h = Math.floor(m / 60)
     return h > 0 ? h + " h " + (m % 60 < 10 ? "0" : "") + m % 60 + " min" : m + " min"
 }
@@ -653,3 +799,850 @@ function healthText(b) {
            (typeof b.cycles === "number" ? " · " + b.cycles + " cycles" : "")
 }
 
+// ── Battery summary, week rows and drain per mode ───────────────────────────
+// Rows are [t, cap, ac, mode, status, event, power]; power is "eco" | "normal"
+// | "max" | null, and missing on rows from before it was logged.
+// A row-to-row gap longer than this is unlogged (shutdown or logged off): it
+// counts as nothing and breaks lines and drains.
+var GAP_SECS = 2 * 3600 + 600
+
+// The usable rows: damaged ones (not a row, no time, no capacity) and rows
+// older than the one before them (clock set back) are dropped.
+function batteryRows(points) {
+    var out = [], last = -Infinity
+    for (var i = 0; i < (points || []).length; i++) {
+        var r = points[i]
+        if (!r || typeof r !== "object" || typeof r[0] !== "number" || typeof r[1] !== "number") continue
+        if (r[0] < last) continue
+        last = r[0]
+        out.push(r)
+    }
+    return out
+}
+
+// The history as spans { a, b, state, power, ac, capA, capB, nextAc }: what the
+// machine was doing from a to b. capB / nextAc are null where no row follows.
+// "asleep" runs from a sleep row to the next wake/start (it may be long: the
+// gap rule does not apply), with ac null when AC changed meanwhile and held
+// when it went to sleep on AC without charging.
+function batterySpans(points, now) {
+    var rows = batteryRows(points), out = []
+    for (var i = 0; i < rows.length; i++) {
+        var r = rows[i], power = r[6] || null
+        if (r[5] === "sleep") {
+            var j = i + 1
+            while (j < rows.length && rows[j][5] !== "wake" && rows[j][5] !== "start") j++
+            var end = j < rows.length ? rows[j] : null
+            var woke = end && end[5] === "wake"
+            var ac = typeof r[2] === "boolean" ? r[2] : null
+            if (woke && end[2] !== r[2]) ac = null
+            out.push({ a: r[0], b: end ? end[0] : now, state: "asleep", power: power, ac: ac,
+                       held: ac === true && chargeState(r) === "held",
+                       capA: r[1], capB: woke ? end[1] : null, nextAc: woke ? end[2] : null })
+            i = j - 1
+            continue
+        }
+        var next = rows[i + 1], to = next ? next[0] : now
+        if (to <= r[0] || to - r[0] > GAP_SECS) continue
+        out.push({ a: r[0], b: to, state: chargeState(r), power: power, ac: r[2],
+                   capA: r[1], capB: next ? next[1] : null, nextAc: next ? next[2] : null })
+    }
+    return out
+}
+
+function spanOverlap(s, a, b) { return Math.max(0, Math.min(s.b, b) - Math.max(s.a, a)) }
+
+// Percent points the span lost inside [a, b] (never negative), pro rata when
+// it is cut by the window.
+function spanDrop(s, a, b) {
+    var len = s.b - s.a
+    if (s.capB === null || len <= 0) return 0
+    return Math.max(0, s.capA - s.capB) * spanOverlap(s, a, b) / len
+}
+
+// What the last `hours` hours were spent on. `stop` is the charge limit; the
+// numbers here do not depend on it.
+function batterySummary(points, now, hours, stop) {
+    var from = now - hours * 3600
+    var spans = batterySpans(points, now)
+    var sum = { onBattery: { secs: 0, pct: 0 }, charged: null,
+                asleep: { secs: 0, ac: null, held: false, battSecs: 0 }, held: { secs: 0 } }
+    var drop = 0, acSecs = 0, unknown = 0, held = false
+    spans.forEach(function(s) {
+        var secs = spanOverlap(s, from, now)
+        if (secs <= 0) return
+        if (s.state === "battery") {
+            sum.onBattery.secs += secs
+            drop += spanDrop(s, from, now)
+        } else if (s.state === "charging") {
+            if (!sum.charged) sum.charged = { from: s.capA, to: s.capA, secs: 0 }
+            sum.charged.secs += secs
+            sum.charged.to = Math.max(sum.charged.to, s.capB === null ? s.capA : s.capB)
+        } else if (s.state === "held") {
+            sum.held.secs += secs
+        } else {
+            sum.asleep.secs += secs
+            if (s.ac === true) { acSecs += secs; if (s.held) held = true }
+            else if (s.ac === false) sum.asleep.battSecs += secs
+            else unknown += secs
+        }
+    })
+    sum.onBattery.pct = Math.round(drop)
+    if (sum.asleep.secs > 0 && unknown === 0)
+        sum.asleep.ac = sum.asleep.battSecs === 0 ? true : acSecs === 0 ? false : null
+    sum.asleep.held = sum.asleep.ac === true && held
+    return sum
+}
+
+// "3 h 30 min", "55 h", "40 min"
+function spanText(secs) {
+    var m = Math.round(secs / 60)
+    return m >= 60 && m % 60 === 0 ? m / 60 + " h" : sleepDuration(secs)
+}
+
+// Four [label, value, note] rows under the Battery chart.
+function summaryFacts(sum, hours, stop) {
+    var week = hours > 24, s = sum || {}
+    var known = typeof stop === "number" && isFinite(stop)
+    var ob = s.onBattery || { secs: 0, pct: 0 }, ch = s.charged, as = s.asleep || { secs: 0 }
+    var hd = s.held || { secs: 0 }
+    var drop = ob.pct > 0 ? "−" + ob.pct + " %" : "0 %"
+    var onBat = ["On battery", ob.secs > 0 ? spanText(ob.secs) : "none",
+                 ob.secs > 0 ? drop + (week ? " in 7 days" : "") : ""]
+    var charged
+    if (week) {
+        var full = ch && ch.to >= 100
+        charged = ["Charged to 100 %", full ? ch.from + " → 100 %" : "never",
+                   full ? "in " + spanText(ch.secs)
+                   : !ch ? "no charging logged" : hd.secs > 0 ? "care held it" : ""]
+    } else {
+        charged = ["Charged", ch ? ch.from + " → " + ch.to + " %" : "none",
+                   ch ? "in " + spanText(ch.secs) : ""]
+    }
+    var asleep = ["Asleep", "none", ""]
+    if (as.secs > 0) {
+        if (as.ac === true) asleep = ["Asleep", spanText(as.secs) + " on AC", as.held && known ? "held at " + stop + " %" : ""]
+        else if (as.ac === false) asleep = ["Asleep", spanText(as.secs) + " on battery", ""]
+        else asleep = ["Asleep", spanText(as.secs),
+                       as.battSecs > 0 ? spanText(as.battSecs) + " on battery" : ""]
+    }
+    var held = [known ? "Held at " + stop + " %" : "Held on AC", hd.secs > 0 ? spanText(hd.secs) : "none",
+                hd.secs > 0 ? "not charging" : ""]
+    return [onBat, charged, asleep, held]
+}
+
+// The chart's lower edge: the lowest reading less 10 points, to a multiple
+// of 10, between 0 and 40.
+function chartYMin(points) {
+    var rows = batteryRows(points)
+    if (!rows.length) return 0
+    var low = Math.min.apply(null, rows.map(function(r) { return r[1] }))
+    return Math.min(40, Math.max(0, Math.floor((low - 10) / 10) * 10))
+}
+
+// Markers for the chart: unplug / plug / mode change on battery / the first
+// held row after charging ("stop") / the lowest point / now.
+function chartEvents(points, now) {
+    var rows = batteryRows(points), out = [], low = null
+    for (var i = 0; i < rows.length; i++) {
+        var r = rows[i], prev = rows[i - 1]
+        var kind = null
+        if (r[5] === "unplug") kind = "unplug"
+        else if (r[5] === "plug") kind = "plug"
+        else if (r[5] === "mode" && chargeState(r) === "battery") kind = "mode"
+        else if (prev && chargeState(prev) === "charging" && chargeState(r) === "held") kind = "stop"
+        if (kind) out.push({ t: r[0], cap: r[1], kind: kind })
+        if (!low || r[1] < low[1]) low = r
+    }
+    if (low) out.push({ t: low[0], cap: low[1], kind: "low", label: low[1] + " %" })
+    var last = rows[rows.length - 1]
+    if (last && now - last[0] <= GAP_SECS) out.push({ t: now, cap: last[1], kind: "now" })
+    return out.sort(function(a, b) { return a.t - b.t })
+}
+
+// Seven rows of the last seven local days, oldest first: the day's readings,
+// its spans cut to the day, the percent used on battery (null: none), the
+// day's bounds a..b and its charge line (spanLine).
+function weekRows(points, now) {
+    var rows = batteryRows(points), spans = batterySpans(points, now)
+    var today = new Date(now * 1000), out = []
+    for (var k = 6; k >= 0; k--) {
+        var d0 = new Date(today.getFullYear(), today.getMonth(), today.getDate() - k)
+        var d1 = new Date(today.getFullYear(), today.getMonth(), today.getDate() - k + 1)
+        var a = d0.getTime() / 1000, b = d1.getTime() / 1000
+        var daySpans = [], used = 0, battery = 0
+        spans.forEach(function(s) {
+            var secs = spanOverlap(s, a, b)
+            if (secs <= 0) return
+            daySpans.push({ a: Math.max(s.a, a), b: Math.min(s.b, b), state: s.state, power: s.power })
+            if (s.state === "battery") { battery += secs; used += spanDrop(s, a, b) }
+        })
+        out.push({
+            label: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d0.getDay()],
+            today: k === 0,
+            used: battery > 0 ? Math.round(used) : null,
+            series: rows.filter(function(r) { return r[0] >= a && r[0] < b })
+                        .map(function(r) { return [r[0], r[1]] }),
+            spans: daySpans, a: a, b: b, line: spanLine(spans, a, b) })
+    }
+    return out
+}
+
+// Percent per hour (negative: draining) for each power mode awake on battery,
+// and asleep on battery, each { pctPerHour, hours } or null under half an hour.
+// Pairs of rows both on battery (ac === false), not across a sleep or a gap;
+// the earlier row's power gets the pair. Rows without power feed no mode.
+function drainPerMode(points, now) {
+    var acc = { eco: [0, 0], normal: [0, 0], max: [0, 0], asleep: [0, 0] }   // [secs, lost]
+    batterySpans(points, now).forEach(function(s) {
+        if (s.capB === null || s.ac !== false) return
+        var key = null
+        if (s.state === "asleep") key = "asleep"
+        else if (s.state === "battery" && s.nextAc === false && acc[s.power]) key = s.power
+        if (!key) return
+        acc[key][0] += s.b - s.a
+        acc[key][1] += s.capA - s.capB
+    })
+    var out = {}
+    for (var k in acc) {
+        var h = acc[k][0] / 3600
+        out[k] = h >= 0.5 ? { pctPerHour: -acc[k][1] / h, hours: h } : null
+    }
+    return out
+}
+
+// "−6.5 %/h"; a drain that rounds to nothing is "0.0 %/h", never "−0.0".
+function drainText(v) {
+    if (typeof v !== "number") return ""
+    var a = Math.abs(v).toFixed(1)
+    return (a === "0.0" ? "" : "−") + a + " %/h"
+}
+
+// Only when both drain: nothing against nothing is no finding.
+function drainHint(d) {
+    if (!d || !d.asleep || !d.eco) return ""
+    var asleep = Math.abs(d.asleep.pctPerHour), eco = Math.abs(d.eco.pctPerHour)
+    if (!(asleep > 0) || !(eco > 0)) return ""
+    return asleep >= 0.6 * eco
+        ? "Asleep on battery costs almost as much as Eco awake: this laptop sleeps in s2idle." : ""
+}
+
+var MODE_NAMES = { eco: "Eco", normal: "Normal", max: "Max" }
+var BATTERY_STATE_TEXT = { charging: "charging", battery: "on battery", held: "held on AC", asleep: "asleep" }
+
+// The bars under "On battery, per hour": one row per mode and asleep, each a
+// share of the largest drain; a mode without half an hour on battery says so.
+function drainRows(d) {
+    var src = d || {}, ids = ["eco", "normal", "max", "asleep"], top = 0
+    ids.forEach(function(id) {
+        var v = src[id] ? src[id].pctPerHour : null
+        if (typeof v === "number") top = Math.max(top, Math.abs(v))
+    })
+    return ids.map(function(id) {
+        var v = src[id] && typeof src[id].pctPerHour === "number" ? src[id].pctPerHour : null
+        return { id: id, name: MODE_NAMES[id] || "Asleep", value: v,
+                 frac: v !== null && top > 0 ? Math.abs(v) / top : 0,
+                 text: v !== null ? drainText(v) : "not enough time on battery yet" }
+    })
+}
+
+// The charge a span shows at time t: a straight line from capA to capB, or
+// flat where no row follows it.
+function spanCapAt(s, t) {
+    if (s.capB === null || s.capB === undefined || !(s.b > s.a)) return s.capA
+    var f = Math.max(0, Math.min(1, (t - s.a) / (s.b - s.a)))
+    return s.capA + (s.capB - s.capA) * f
+}
+
+// The charge line inside [a, b]: one piece per span, cut to the window,
+// dashed (asleep) where nothing was read. Gaps between spans stay empty.
+function spanLine(spans, a, b) {
+    var out = []
+    var list = spans || []
+    list.forEach(function(s) {
+        var lo = Math.max(s.a, a), hi = Math.min(s.b, b)
+        if (!(hi > lo)) return
+        out.push({ a: lo, b: hi, capA: spanCapAt(s, lo), capB: spanCapAt(s, hi), asleep: s.state === "asleep" })
+    })
+    return out
+}
+
+// The state strip inside [a, b]: back-to-back spans of one state are one
+// block (the hourly rows would otherwise cut it into slivers).
+function stateBlocks(spans, a, b) {
+    var out = []
+    var list = spans || []
+    list.forEach(function(s) {
+        var lo = Math.max(s.a, a), hi = Math.min(s.b, b)
+        if (!(hi > lo)) return
+        var last = out[out.length - 1]
+        if (last && last.state === s.state && last.b === lo) last.b = hi
+        else out.push({ a: lo, b: hi, state: s.state })
+    })
+    return out
+}
+
+// A week row's right-hand column.
+function weekUsedText(row) {
+    var r = row || {}
+    if (typeof r.used === "number") return r.used > 0 ? "−" + r.used + " %" : "0 %"
+    return (r.spans || []).length > 0 ? "on AC" : "no data"
+}
+
+// What the meter's colour says: charging, on battery, or neither (on AC).
+function batteryState(b) {
+    if (!b) return "held"
+    if (b.status === "Charging") return "charging"
+    if (b.status === "Discharging") return "battery"
+    return "held"
+}
+
+// The Battery section's caption: what the battery does, then its health.
+function batterySub(b) {
+    if (!b) return ""
+    var left = minutesText(b.minutes_left), lead = ""
+    var target = b.limit && typeof b.limit.stop === "number" ? b.limit.stop : 100
+    if (b.status === "Discharging") lead = "On battery" + (left ? ", " + left + " left" : "")
+    else if (b.status === "Charging")
+        lead = left ? "Charging, " + left + " to " + target + " %" : "Charging to " + target + " %"
+    else if (b.charge_mode === "inhibit-charge" && typeof b.capacity === "number")
+        lead = "Held at " + b.capacity + " %, running from the adapter"
+    else if (b.status) lead = capitalised(String(b.status).toLowerCase()) + ", running from the adapter"
+    var parts = []
+    if (lead) parts.push(lead + ".")
+    if (typeof b.health_pct === "number") parts.push("Health " + b.health_pct + " % of design.")
+    return parts.join(" ")
+}
+
+// A chart marker in words, for the tooltip.
+function chartEventText(e, spans) {
+    var at = " at " + e.cap + " %"
+    if (e.kind === "unplug") return "Unplugged" + at
+    if (e.kind === "plug") return "Plugged in" + at
+    if (e.kind === "stop") return "Charging stopped" + at
+    if (e.kind === "wake") return "Woke up" + at
+    if (e.kind === "sleep")
+        return "Went to sleep" + (e.ac === true ? " on AC" : e.ac === false ? " on battery" : "") + at
+    if (e.kind === "mode") {
+        var s = (spans || []).filter(function(x) { return x.a === e.t })[0]
+        return s && MODE_NAMES[s.power] ? MODE_NAMES[s.power] + " on" + at : "Mode changed" + at
+    }
+    return ""
+}
+
+// The chart's tooltip at time t: "10:00", then "73 % · on battery, Eco",
+// then the marker within `slack` seconds, if any (sleeps and wakes count).
+function batteryTip(spans, events, t, slack) {
+    var list = spans || [], s = null
+    for (var i = 0; i < list.length; i++) {
+        if (t >= list[i].a && t < list[i].b) { s = list[i]; break }
+        if (t === list[i].b) s = list[i]
+    }
+    var head = clockText(t)
+    if (!s) return head + "\nno readings"
+    var line
+    if (s.state === "asleep") {
+        var gone = s.capB !== null && s.capB !== s.capA
+        line = (gone ? s.capA + " → " + s.capB : s.capA) + " % · asleep"
+            + (s.ac === true ? " on AC" : s.ac === false ? " on battery" : "")
+    } else {
+        line = Math.round(spanCapAt(s, t)) + " % · " + BATTERY_STATE_TEXT[s.state]
+            + (MODE_NAMES[s.power] ? ", " + MODE_NAMES[s.power] : "")
+    }
+    var marks = (events || []).filter(function(e) {
+        return e.kind === "unplug" || e.kind === "plug" || e.kind === "mode" || e.kind === "stop"
+    })
+    list.forEach(function(x) {
+        if (x.state !== "asleep") return
+        marks.push({ t: x.a, cap: x.capA, kind: "sleep", ac: x.ac })
+        if (x.capB !== null) marks.push({ t: x.b, cap: x.capB, kind: "wake" })
+    })
+    var near = null
+    marks.forEach(function(e) {
+        var d = Math.abs(e.t - t)
+        if (d <= slack && (near === null || d < Math.abs(near.t - t))) near = e
+    })
+    var ev = near ? chartEventText(near, list) : ""
+    return head + "\n" + line + (ev ? "\n" + ev : "")
+}
+
+function careLine(stop) {
+    if (typeof stop !== "number" || !isFinite(stop)) return ""
+    return "Stops charging at " + stop + " %, resumes at " + (stop - 5) + " %, also while asleep on AC."
+}
+
+
+// Sustained CPU watts Eco writes per level (Intel); the same numbers as levelText.
+var ECO_PL1 = { gentle: 35, deep: 25, deepest: 20 }
+
+function capitalised(s) { return s ? s.charAt(0).toUpperCase() + s.slice(1) : "" }
+
+// The factory PL1 in watts, for the Normal tile. In Eco: the value Eco saved
+// before it wrote its own (the first readable path of the rapl_pl1 knob). In
+// Normal: the live value, which is the factory one there. In Max (its own
+// limit) and in Eco without a saved knob: null.
+function factoryPl1(st) {
+    var c = (st && st.cpu) || {}
+    if (st && st.mode === "eco") {
+        var knobs = st.knobs || []
+        for (var i = 0; i < knobs.length; i++) {
+            if (knobs[i].id !== "rapl_pl1" || !knobs[i].saved) continue
+            for (var p in knobs[i].saved) {
+                var uw = Number(knobs[i].saved[p])
+                if (isFinite(uw) && uw > 0) return Math.round(uw / 1000000)
+            }
+        }
+    }
+    return st && st.mode === "normal" ? num(c.pl1_w) : null
+}
+
+// The small print under a mode tile.
+function modeTileSpec(mode, st, o) {
+    o = o || {}
+    st = st || {}
+    if (mode === "eco") {
+        if (st.cpu_eco === "freq") {
+            if (o.level === "deepest")
+                return "Clock ceiling " + (isFinite(o.maxPct) && typeof o.maxPct === "number"
+                                           ? Math.min(o.maxPct, 30) : 30) + " %"
+            // The ceiling Eco applies at Deep: the same clamp as commandsFor.
+            if (o.level === "deep")
+                return "Clock ceiling " + Math.max(20, Math.min(100, Math.round(Number(o.maxPct)) || 40)) + " %"
+            return "No CPU cap"
+        }
+        return (ECO_PL1[o.level] || ECO_PL1.gentle) + " W limit"
+    }
+    if (mode === "normal") {
+        var w = factoryPl1(st)
+        return w !== null ? w + " W, factory" : "Factory limits"
+    }
+    if (st.max && st.max.state === "paused") return "Paused"
+    var pl1 = st.cpu ? num(st.cpu.pl1_w) : null
+    return st.mode === "max" && pl1 !== null ? pl1 + " W held" : "Full power"
+}
+
+function maxUnsupportedText(st) {
+    if (!st || st.max_supported !== false) return ""
+    return st.max_unsupported_reason || ""
+}
+
+// The limits section's one-liner; cause is cpuCause().text. With nothing
+// to say: no fresh reading while "Show watts" is on, else how to get one.
+function limitsSub(stats, pl1, cause, showWatts) {
+    cause = cause || ""
+    if (!stats) return cause || (showWatts ? "No fresh reading"
+                                           : "Turn on \"Show watts\" to see what holds the CPU back.")
+    var s = (cause ? cause + ". " : "") + "Last 10 min " + stats.lo + "–" + stats.hi + " W"
+    if (num(pl1) !== null && num(stats.atLimitPct) !== null)
+        s += ", at the limit " + stats.atLimitPct + " % of the time"
+    return s + "."
+}
+
+function heatSeverity(tempC, tjC) {
+    if (num(tempC) === null || num(tjC) === null) return "normal"
+    if (tempC >= tjC - 5) return "negative"
+    if (tempC >= tjC - 15) return "warning"
+    return "normal"
+}
+
+// Where the CPU starts throttling: the 8BAB's TCC offset is 3 °C; the other
+// boards have no known offset, so TjMax itself. null without TjMax.
+function throttleAt(st) {
+    var tj = st && st.cpu ? num(st.cpu.tjmax_c) : null
+    if (tj === null) return null
+    return st.board === "8BAB" ? tj - 3 : tj
+}
+
+function heatSub(st) {
+    st = st || {}
+    var parts = []
+    var rpm = ((st.fans && st.fans.rpm) || []).filter(function(r) { return num(r) !== null })
+    if (rpm.length) {
+        var stopped = rpm.every(function(r) { return r === 0 })
+        parts.push(stopped ? "Fans stopped." : "Fans " + rpm.join(" / ") + " rpm.")
+    }
+    var tj = throttleAt(st), t = num(st.pkg_temp_c)
+    if (tj !== null && t !== null) {
+        var d = Math.round(tj - t)
+        parts.push(d > 0 ? d + " °C below throttling." : "At the throttling point.")
+    }
+    if (fanDriverWarning(st) !== "") parts.push("Fans may stop after profile changes.")
+    return parts.join(" ")
+}
+
+// The share of the ring's records each limit was active in, biggest first.
+// Records without a cpu_limit list (older sampler) are not counted.
+function limitShares(ring) {
+    var recs = (ring || []).filter(function(e) { return e && Array.isArray(e.cpu_limit) })
+    if (!recs.length) return []
+    var count = {}, order = []
+    recs.forEach(function(e) {
+        e.cpu_limit.forEach(function(n) {
+            if (!(n in count)) { count[n] = 0; order.push(n) }
+            count[n]++
+        })
+    })
+    return order.map(function(n) { return { name: n, pct: Math.round(100 * count[n] / recs.length) } })
+        .sort(function(a, b) { return b.pct - a.pct })
+}
+
+function percentText(s) {
+    var m = /^\s*(\d+)\s*%?\s*$/.exec(String(s === null || s === undefined ? "" : s))
+    return m ? m[1] + " %" : null
+}
+
+function knobById(st, id) {
+    var ks = (st && st.knobs) || []
+    for (var i = 0; i < ks.length; i++) if (ks[i].id === id) return ks[i]
+    return null
+}
+
+// The Limits section's value: PL1 on Intel, the clock ceiling on AMD.
+function limitsValue(st) {
+    st = st || {}
+    var c = st.cpu || {}
+    if (st.cpu_eco === "freq") {
+        var k = knobById(st, "max_pct")
+        var p = k ? percentText(k.current_human) : null
+        return p !== null ? "Ceiling " + p : ""
+    }
+    var pl1 = num(c.eff_pl1_w) !== null ? c.eff_pl1_w : num(c.pl1_w)
+    return pl1 !== null ? "PL1 " + pl1 + " W" : ""
+}
+
+// The limit knobs, now and as Eco found them (what they are without Eco).
+function limitRows(st) {
+    st = st || {}
+    var eco = st.mode === "eco"
+    var rows = []
+    function first(saved) {
+        for (var p in saved || {}) return saved[p]
+        return null
+    }
+    function add(label, id, found) {
+        var k = knobById(st, id)
+        if (!k || !k.current_human) return
+        var now = percentText(k.current_human) || k.current_human
+        var without = now
+        if (eco) {
+            var f = found(first(k.saved))
+            if (f !== null) without = f
+        }
+        rows.push({ label: label, now: now, without: without })
+    }
+    function watts(v) {
+        var uw = Number(v)
+        return v !== null && isFinite(uw) && uw > 0 ? Math.round(uw / 1000000) + " W" : null
+    }
+    add("Sustained", "rapl_pl1", watts)
+    add("Bursts", "rapl_pl2", watts)
+    add("Clock ceiling", "max_pct", function(v) {
+        if (st.cpu_eco === "freq") return v !== null ? "100 %" : null
+        return v !== null ? percentText(v) : null
+    })
+    return rows
+}
+
+var EC_8A17_NOTE = "On this laptop the embedded controller caps the CPU at 45 W " +
+    "after 20 to 40 s of full load, whatever the profile; the GPU " +
+    "keeps its full limit. Max keeps the profile and the fans where " +
+    "you put them and cannot lift that cap."
+
+// The EC's power cap: the 8A17's own (no keep-alive holds it off), or, in
+// Max on the other boards, whether the keep-alive holds the 120 s 44 W
+// fallback off. "" elsewhere.
+function ecLine(st, nowSec) {
+    st = st || {}
+    if (st.board === "8A17") return EC_8A17_NOTE
+    if (st.mode !== "max") return ""
+    var m = st.max
+    if (!m || m.state !== "active") return "EC 44 W fallback: not held off while paused"
+    return "EC 44 W fallback: held off" + (m.last_tick
+        ? ", keep-alive " + Math.max(0, Math.round(nowSec - m.last_tick)) + " s ago" : "")
+}
+
+// The ecLine's colour: the 44 W fallback held off by the keep-alive reads
+// positive, not held off (paused) neutral; the 8A17's note and "" stay muted.
+function ecTone(st) {
+    st = st || {}
+    if (st.board === "8A17" || st.mode !== "max") return ""
+    return st.max && st.max.state === "active" ? "positive" : "neutral"
+}
+
+// The dGPU runs hot from 85 °C: its temperature reads in the warning colour.
+function gpuHot(g) {
+    return !!g && typeof g.temp_c === "number" && g.temp_c >= 85
+}
+
+// Who runs the fans: Max with a fan choice, else the firmware.
+function fanControlText(st) {
+    st = st || {}
+    var own = "the laptop's own curve"
+    var m = st.max
+    if (st.mode !== "max" || !m || m.state !== "active") return own
+    if (m.fans_state === "max") return "Max: fans at full speed"
+    if (m.fans === "boost") return "Max: fans on Boost"
+    if (m.fans === "early") return "Max: fans on Early"
+    return "Max: " + own
+}
+
+// A helper's stderr for the alert: of a Python traceback only its last
+// line (the exception and its message), anything else as it is.
+function errorTail(text) {
+    var s = String(text === null || text === undefined ? "" : text)
+    if (s.indexOf("Traceback (most recent call last)") < 0) return s.trim()
+    var lines = s.split("\n").map(function(l) { return l.trim() }).filter(function(l) { return l !== "" })
+    return lines.length ? lines[lines.length - 1] : s.trim()
+}
+
+// The one alert the popup shows: an action error, else a status error, else
+// a fan stall that is going on. retry is for the action error with a known
+// target. "Nothing changed" is said only of a mode switch that touched
+// nothing: o.partial when a step went through (max off before a failed eco
+// on, knobs Eco could set), and o.from, the mode it started from, when the
+// mode moved anyway.
+function alertFor(o) {
+    o = o || {}
+    var current = capitalised(o.mode)
+    if (o.actionError) {
+        var reason = errorTail(o.actionError)
+        // "Busy" reads "busy"; "RAPL", "NVIDIA" and "PermissionError" keep
+        // their capitals.
+        if (/^[A-Z][a-z]+(?![A-Za-z])/.test(reason)) reason = reason.charAt(0).toLowerCase() + reason.slice(1)
+        if (!/[.!?]$/.test(reason)) reason += "."
+        var target = capitalised(o.pendingMode)
+        var head = !target ? "The change didn't apply"
+            : target + (o.pendingMode === "max" ? " didn't start"
+                        : o.pendingMode === "eco" ? " didn't turn on" : " didn't apply")
+        var unchanged = !!target && !o.partial && (!o.from || o.from === o.mode)
+        return { kind: "error", retry: !!target,
+                 text: head + ": " + reason + (unchanged ? " Nothing changed. " + current + " is still on." : "") }
+    }
+    if (o.statusError)
+        return { kind: "error", retry: false, text: "Status could not be read: " + errorTail(o.statusError) }
+    // Released and unreadable are history: the Heat body's Fan watch fact
+    // shows them; the record stays in /run until a reboot.
+    var fs = o.st && o.st.fan_stall
+    if (!fs || (fs.state !== "checking" && fs.state !== "stalled")) return null
+    var stall = fanStallText(o.st)
+    if (!stall) return null
+    var text = stall.replace(/[;:] (.)/, function(_, c) { return ". " + c.toUpperCase() })
+    return { kind: "stall", retry: false, text: text + (/[.!?]$/.test(text) ? "" : ".") }
+}
+
+function modeForKey(text) {
+    return { "1": "eco", "2": "normal", "3": "max" }[text] || null
+}
+
+var SECTION_IDS = ["gpuHolder", "limits", "heat", "gpu", "battery", "eco"]
+
+function openSet(str) {
+    return String(str || "").split(",").filter(function(id) { return SECTION_IDS.indexOf(id) >= 0 })
+}
+
+function toggleOpen(str, id) {
+    if (SECTION_IDS.indexOf(id) < 0) return openSet(str).join(",")
+    var set = openSet(str), at = set.indexOf(id)
+    if (at >= 0) set.splice(at, 1); else set.push(id)
+    return set.join(",")
+}
+
+// "was 55 W": the value a knob had before Eco (status' saved_human), while
+// Eco is on and the value now is another one; "" otherwise.
+function knobWas(st, k) {
+    if (!st || st.mode !== "eco" || !k) return ""
+    var was = k.saved_human
+    if (typeof was !== "string" || was === "" || was === k.current_human) return ""
+    return "was " + was
+}
+
+// "5 in place": the knobs of the level Eco holds right now.
+function ecoChangesValue(st) {
+    var n = 0
+    var knobs = (st && st.knobs) || []
+    for (var i = 0; i < knobs.length; i++) {
+        var k = knobs[i]
+        if (k.in_level && !k.managed && k.eco_target !== null &&
+                k.eco_target !== undefined && k.at_eco) n++
+    }
+    return n + " in place"
+}
+
+
+// ---- dGPU lanes, holders and the Flatpak fix --------------------------------
+
+function holderNames(ev) {
+    var out = []
+    ;(ev.holders || []).forEach(function(h) {
+        if (h && h.name && out.indexOf(h.name) < 0) out.push(h.name)
+    })
+    return out
+}
+
+// Awake periods [{a, b, names, live}] from the events; b is now while still awake.
+// A `start` event is the sampler starting again: a period it left open (it
+// died, or the session ended without a stop line) ends at the last event
+// before, the last time it was seen.
+function awakePeriods(log, now) {
+    var out = [], cur = null
+    var evs = (log && log.events) || []
+    for (var i = 0; i < evs.length; i++) {
+        var ev = evs[i]
+        if (ev.start && cur) { cur.b = evs[i - 1].t; cur.live = false; cur = null }
+        if (ev.awake) {
+            if (!cur) { cur = { a: ev.t, b: now, names: [], live: true }; out.push(cur) }
+            holderNames(ev).forEach(function(n) { if (cur.names.indexOf(n) < 0) cur.names.push(n) })
+        } else if (cur) {
+            cur.b = ev.t; cur.live = false; cur = null
+        }
+    }
+    return out
+}
+
+// Per holder name the stretches it was seen holding the GPU awake.
+// cardAwake === false: the card reads asleep, so a stretch the log still has
+// open ended at its last event, not now, and nothing is live (a stale log).
+function gpuLanes(log, now, dayStart, cardAwake) {
+    var evs = log && log.events
+    if (!evs || !evs.length) return { since: null, total: 0, lanes: [] }
+    var stale = cardAwake === false && evs[evs.length - 1].awake
+    if (stale) now = Math.min(now, evs[evs.length - 1].t)
+    var since = Math.max(dayStart || 0, evs[0].t)
+    var open = {}, order = [], segs = {}
+    function close(n, t) {
+        var a = Math.max(open[n], since), b = Math.min(t, now)
+        if (b > a) segs[n].push({ a: a, b: b, live: false })
+        delete open[n]
+    }
+    evs.forEach(function(ev, i) {
+        // The sampler started again: what it left open ended unseen.
+        if (ev.start && i > 0) for (var o in open) close(o, evs[i - 1].t)
+        var names = ev.awake ? holderNames(ev) : []
+        for (var n in open) if (names.indexOf(n) < 0) close(n, ev.t)
+        names.forEach(function(n) {
+            if (open[n] === undefined) {
+                open[n] = ev.t
+                if (!segs[n]) { segs[n] = []; order.push(n) }
+            }
+        })
+    })
+    for (var n in open) {
+        var a = Math.max(open[n], since)
+        if (now > a) segs[n].push({ a: a, b: now, live: true })
+    }
+    var total = 0
+    awakePeriods(log, now).forEach(function(p) {
+        var a = Math.max(p.a, since)
+        if (p.b > a) total += p.b - a
+    })
+    var lanes = order.filter(function(n) { return segs[n].length }).map(function(n) {
+        var t = 0
+        segs[n].forEach(function(s) { t += s.b - s.a })
+        if (stale) segs[n].forEach(function(sg) { sg.live = false })
+        return { name: n, total: t, segs: segs[n] }
+    })
+    return { since: since, total: total, lanes: lanes }
+}
+
+// The last finished awake period: who held it and when.
+function lastWoken(log, now) {
+    var done = awakePeriods(log, now).filter(function(p) { return !p.live })
+    if (!done.length) return null
+    var p = done[done.length - 1]
+    return { names: p.names.slice().sort(), from: p.a, to: p.b }
+}
+
+function gpuAsleepSub(log, now) {
+    var none = "Asleep. Turn on \"Show watts\" to record who wakes it."
+    if (!log || log.recording === false) return none
+    var evs = log.events || []
+    var last = evs.length ? evs[evs.length - 1] : null
+    var parts = []
+    parts.push(last && !last.awake ? "Asleep since " + clockText(last.t) + "." : "Asleep.")
+    var lw = lastWoken(log, now)
+    if (lw && lw.names.length)
+        parts.push("Last woken by " + joinNames(lw.names) + ", " + clockText(lw.from)
+                   + "\u2013" + clockText(lw.to) + ".")
+    var d = new Date(now * 1000)
+    d.setHours(0, 0, 0, 0)
+    // The card reads asleep: a period the log still has open ended at its last
+    // event, not now (a stale log must not count the time since).
+    var awake = gpuLanes(log, now, d.getTime() / 1000, false).total
+    if (awake >= 30) parts.push("Awake " + sleepDuration(awake) + " today.")
+    return parts.join(" ")
+}
+
+function keptAwakeTitle(holders) {
+    var names = keepers(holders).map(function(h) { return h.name }).sort()
+    return names.length ? "Kept awake by " + joinNames(names) : ""
+}
+
+function holderReason(h) {
+    h = h || {}
+    if (h.egl_nvidia === true && h.has_context === false)
+        return "It loaded NVIDIA\u2019s EGL library but draws on the Intel GPU."
+    if (h.has_context === true) return "Rendering on the GPU."
+    var note = typeof h.note === "string" ? h.note.trim() : ""
+    if (!note) return "Holds the GPU open."
+    note = capitalised(note)
+    return /[.!?]$/.test(note) ? note : note + "."
+}
+
+function holderSub(h, log, now, gpuW, fullWh, onBattery) {
+    h = h || {}
+    // From when this holder was first seen in the current awake period; the
+    // wake event's time when no event lists it. Others joining do not reset it.
+    var t = null, seen = null
+    ;((log && log.events) || []).forEach(function(ev) {
+        if (!ev.awake || ev.start) { t = null; seen = null }
+        if (!ev.awake) return
+        if (seen === null) { t = ev.t; seen = {} }
+        holderNames(ev).forEach(function(n) { if (seen[n] === undefined) seen[n] = ev.t })
+    })
+    if (seen !== null && h.name && seen[h.name] !== undefined) t = seen[h.name]
+    if (num(h.started) !== null && (t === null || h.started > t)) t = h.started
+    var s = t !== null && now >= t ? "For " + sleepDuration(now - t) + ". " : ""
+    s += holderReason(h)
+    if (onBattery && num(gpuW) !== null && gpuW > 0 && num(fullWh) !== null && fullWh > 0)
+        s += " About " + Math.round(gpuW / fullWh * 100) + " % of the battery per hour."
+    return s
+}
+
+// Holders open on the GPU that do not keep it awake.
+function alsoOpen(holders) {
+    var names = []
+    ;(holders || []).forEach(function(h) {
+        if (h && !h.awake && h.name && names.indexOf(h.name) < 0) names.push(h.name)
+    })
+    return names.length ? joinNames(names.sort()) + " (display only, does not keep it awake)" : ""
+}
+
+// Flatpak app ids go onto a command line: only the reverse-DNS shape passes.
+function validAppId(id) {
+    return typeof id === "string" && id.length <= 255
+        && /^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*){2,}$/.test(id)
+}
+
+// The apps the user's Flatpak overrides keep on the Intel GPU (status --deep
+// lists them): valid ids only, once each, sorted; `except` is the app the fix
+// block above already shows with its own Undo.
+function eglOverrides(dgpu, except) {
+    var out = []
+    ;((dgpu && dgpu.egl_overrides) || []).forEach(function(id) {
+        if (validAppId(id) && id !== except && out.indexOf(id) < 0) out.push(id)
+    })
+    return out.sort()
+}
+
+function flatpakFixable(h) {
+    return !!h && validAppId(h.app) && h.has_context === false
+        && h.egl_nvidia === true && !!h.mesa_egl
+}
+
+function gpuFixCommand(helper, action, appId) {
+    if (action !== "set" && action !== "undo") return null
+    if (!validAppId(appId)) return null
+    return helper + " --json gpu-fix " + action + " " + appId
+}
+
+function GPU_LOG_COMMAND(helper) { return helper + " --json gpu-log --hours 24" }

@@ -34,6 +34,14 @@ spec = importlib.util.spec_from_loader(
 eco = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(eco)
 
+# The helper settles and polls with time.sleep (2 s here, 8 s there): nothing
+# in this suite needs a real wait, and without this it takes minutes.
+eco.time.sleep = lambda s: None
+# status falls back to the real `powerprofilesctl get` when platform_profile has no
+# name: a 0.3 s Python process per call, and the real machine's answer. No test
+# here wants either (the ones that care replace it themselves).
+eco.ppd_profile_ctl = lambda: None
+
 
 # ---------------------------------------------------------------------------
 # harness
@@ -563,8 +571,13 @@ fake_sysfs(BASE)
 fake_max_env()
 st = capture(eco.cmd_status, args())
 check("max block is null when not running", st["max"] is None, st.get("max"))
-check("fans found by hwmon name, not number",
-      st["fans"]["available"] and st["fans"]["rpm"] == [3700, 4000], st["fans"])
+check("plain status: no EC read for the fans, the static flags stay",
+      st["fans"]["rpm"] == [] and st["fans"]["pwm_enable"] is None and st["fans"]["available"] is True
+      and st["fans"]["auto_writable"] is False and "full_speed_ok" in st["fans"], st["fans"])
+st = capture(eco.cmd_status, args(deep=True))
+check("fans found by hwmon name, not number (--deep reads them)",
+      st["fans"]["available"] and st["fans"]["rpm"] == [3700, 4000]
+      and st["fans"]["pwm_enable"] == "2", st["fans"])
 check("package temperature from x86_pkg_temp", st["pkg_temp_c"] == 70, st["pkg_temp_c"])
 check("on AC", st["on_ac"] is True, st["on_ac"])
 
@@ -1407,12 +1420,57 @@ check("history: about 25 bytes a line", len(pathlib.Path(eco.CHARGE_HISTORY).rea
                                            .splitlines()[0]) <= 30)
 rows = eco.history_read(0)
 check("history reads back, damaged lines skipped",
-      rows == [[100, 67, True, "auto", "Charging", "plug"],
-               [200, 68, None, None, "Unknown", None]], rows)
+      rows == [[100, 67, True, "auto", "Charging", "plug", "normal"],
+               [200, 68, None, None, "Unknown", None, "normal"]], rows)
 check("history: only the asked window", eco.history_read(150) == rows[1:])
 eco.history_trim(150 + 7 * 86400, days=7)
 check("trim drops what is older than the window",
       [r[0] for r in eco.history_read(0)] == [200], eco.history_read(0))
+
+# The power mode rides on every line as a 7th field.
+for pw, ch in (("eco", "e"), ("normal", "n"), ("max", "m"), (None, "-")):
+    ln = eco.history_line(5, snap(50), "plug", pw)
+    check(f"history line: power {pw} is written as {ch} and read back",
+          ln.split()[6] == ch and eco.parse_history_line(ln)[6] == pw, ln)
+check("history: an old 6-field line still parses, power None",
+      eco.parse_history_line("100 67 1 a C plug\n") == [100, 67, True, "auto", "Charging", "plug", None])
+check("history: a later format's extra fields are ignored",
+      eco.parse_history_line("100 67 1 a C plug n x\n") == [100, 67, True, "auto", "Charging", "plug", "normal"])
+check("history: 5 fields is damaged", eco.parse_history_line("100 67 1 a C\n") is None)
+check("history: an unknown power letter reads as None",
+      eco.parse_history_line("100 67 1 a C plug z\n")[6] is None)
+check("history: still about 25 bytes a line", len(eco.history_line(1700000000, snap(100), "unplug", "normal")) <= 32)
+
+# Rounds: a `mode` event only on battery, only when the power mode changed.
+open(eco.CHARGE_HISTORY, "w").close()
+modes = iter(["normal", "eco", "eco", "max", "max", "eco"])
+real_cm = eco.current_mode
+eco.current_mode = lambda: next(modes)
+lp = eco.history_point(1000, snap(60, ac=False, status="Discharging"), "start", None)
+check("round: the first line records its power mode", lp == "normal")
+lp = eco.history_point(1030, snap(60, ac=False, status="Discharging"), None, lp)
+check("round on battery after a mode change: a mode event",
+      lp == "eco" and eco.history_read(0)[-1][5] == "mode" and eco.history_read(0)[-1][6] == "eco",
+      eco.history_read(0))
+n = len(eco.history_read(0))
+lp = eco.history_point(1060, snap(60, ac=False, status="Discharging"), None, lp)
+check("round: same mode again writes nothing", lp == "eco" and len(eco.history_read(0)) == n)
+lp = eco.history_point(1090, snap(60, ac=True), None, lp)
+check("round on AC after a mode change: no mode event, nothing written, last stays",
+      lp == "eco" and len(eco.history_read(0)) == n, eco.history_read(0))
+lp = eco.history_point(1120, snap(60, ac=True), "", lp)
+check("round on AC: a plain point still carries the new power mode",
+      lp == "max" and eco.history_read(0)[-1][5] is None and eco.history_read(0)[-1][6] == "max")
+lp = eco.history_point(1150, snap(60, ac=False, status="Discharging"), "unplug", lp)
+check("round: a named event keeps its name and carries the power",
+      eco.history_read(0)[-1][5] == "unplug" and eco.history_read(0)[-1][6] == "eco")
+eco.current_mode = real_cm
+open(eco.CHARGE_HISTORY, "w").close()
+eco.history_append(100, snap(67), "plug")
+eco.history_append(200, snap(68, ac=None, mode=None, status="Weird"))
+with open(eco.CHARGE_HISTORY, "a") as fh:
+    fh.write("garbage line\n")
+eco.history_trim(150 + 7 * 86400, days=7)
 
 # Capacity as the battery's controller estimates it: every change, and daily.
 DAY = 86400
@@ -1982,6 +2040,441 @@ for n, name, temp in ((2, "acpitz", "40000"), (7, "k10temp", "64875")):
     (sysroot / "hwmon" / f"hwmon{n}" / "temp1_input").write_text(temp)
 eco.HWMON_GLOB = str(sysroot / "hwmon" / "hwmon*")
 check("package temperature from k10temp", eco.pkg_temp_c() == 64, eco.pkg_temp_c())
+cleanup()
+
+# ---------------------------------------------------------------------------
+# 24. gpu-log
+# ---------------------------------------------------------------------------
+print("\n\033[1m24. gpu-log\033[0m")
+import io as _io
+fake_sysfs(BASE)
+eco.GPU_LOG = str(ROOT / "run" / "gpu-wakes")
+eco.WATTS_FILE = str(ROOT / "run" / "watts")
+(ROOT / "run").mkdir(parents=True, exist_ok=True)
+T = 1_800_000_000
+check("no file: no events", eco.gpu_log_read(0) == [])
+eco.gpu_log_append({"t": T, "awake": False, "start": True}, T)
+with open(eco.GPU_LOG, "a") as fh:
+    fh.write("not json at all\n[1, 2]\n{\"awake\": true}\n")
+eco.gpu_log_append({"t": T + 5, "awake": True, "holders": [
+    {"pid": 7, "name": "firefox", "app": None}]}, T + 5)
+evs = eco.gpu_log_read(0)
+check("gpu_log_read skips damaged lines", [e["t"] for e in evs] == [T, T + 5], evs)
+check("since filters", [e["t"] for e in eco.gpu_log_read(T + 1)] == [T + 5])
+check("the log is world-readable", stat.S_IMODE(os.stat(eco.GPU_LOG).st_mode) == 0o644)
+
+# trimming: only once the file passes 256 KiB, and only lines older than 26 h
+old_t = T - eco.GPU_LOG_HOURS * 3600 - 10
+with open(eco.GPU_LOG, "w") as fh:
+    fh.write(json.dumps({"t": old_t, "awake": False}) + "\n")
+    fh.write(json.dumps({"t": T, "awake": False}) + "\n")
+eco.gpu_log_append({"t": T + 1, "awake": True, "holders": []}, T + 1)
+check("small file: nothing is trimmed", len(eco.gpu_log_read(0)) == 3)
+with open(eco.GPU_LOG, "w") as fh:
+    fh.write(json.dumps({"t": old_t, "awake": False}) + "\n")
+    for i in range(300):
+        fh.write(json.dumps({"t": T + i, "awake": False, "pad": "x" * 1000}) + "\n")
+eco.gpu_log_append({"t": T + 1000, "awake": True, "holders": []}, T + 1000)
+evs = eco.gpu_log_read(0)
+check("past 256 KiB: old lines go, the newest fit 128 KiB",
+      os.path.getsize(eco.GPU_LOG) <= 128 * 1024 and evs[-1]["t"] == T + 1000
+      and evs[0]["t"] > T and old_t not in [e["t"] for e in evs], len(evs))
+check("trimmed log is 0644, no temp file left",
+      stat.S_IMODE(os.stat(eco.GPU_LOG).st_mode) == 0o644
+      and not os.path.exists(eco.GPU_LOG + ".tmp"))
+ino = os.stat(eco.GPU_LOG).st_ino
+eco.gpu_log_append({"t": T + 1001, "awake": True, "holders": []}, T + 1001)
+check("the next append does not rewrite the file", os.stat(eco.GPU_LOG).st_ino == ino)
+
+# invalid UTF-8 in the log: reading and trimming survive
+with open(eco.GPU_LOG, "wb") as fh:
+    fh.write(b"\xff\xfe broken\n" + json.dumps({"t": T, "awake": False}).encode() + b"\n")
+check("invalid UTF-8: the line is skipped, reading works",
+      [e["t"] for e in eco.gpu_log_read(0)] == [T])
+with open(eco.GPU_LOG, "ab") as fh:
+    fh.write(b"\xff" * 300000 + b"\n")
+check("invalid UTF-8 during a trim does not raise",
+      eco.gpu_log_append({"t": T + 1, "awake": False}, T + 1) is True
+      and [e["t"] for e in eco.gpu_log_read(0)] == [T, T + 1])
+res = capture(eco.cmd_gpu_log, argparse.Namespace(json=True, hours=24))
+check("gpu-log works over a damaged log", isinstance(res["events"], list))
+
+# cmd_gpu_log
+os.remove(eco.GPU_LOG)
+res = capture(eco.cmd_gpu_log, argparse.Namespace(json=True, hours=24))
+check("gpu-log: the 4 keys, nothing recorded", set(res) == {"now", "boot", "recording", "events"}
+      and res["recording"] is False and res["events"] == [], res)
+now = int(time.time())
+eco.gpu_log_append({"t": now - 100, "awake": True, "holders": []}, now)
+eco.gpu_log_append({"t": now - 30 * 3600, "awake": False}, now)
+(ROOT / "run" / "watts").write_text(json.dumps({"at": now - 2, "interval": 3}))
+res = capture(eco.cmd_gpu_log, argparse.Namespace(json=True, hours=24))
+check("gpu-log: a fresh watts file means recording, window applied",
+      res["recording"] is True and [e["t"] for e in res["events"]] == [now - 100]
+      and 0 < res["boot"] < res["now"], res)
+(ROOT / "run" / "watts").write_text(json.dumps({"at": now - 10, "interval": 3}))
+res = capture(eco.cmd_gpu_log, argparse.Namespace(json=True, hours=24))
+check("gpu-log: a stale watts file is not recording", res["recording"] is False, res)
+(ROOT / "run" / "watts").write_text("garbage")
+res = capture(eco.cmd_gpu_log, argparse.Namespace(json=True, hours=24))
+check("gpu-log: an unreadable watts file is not recording", res["recording"] is False, res)
+for bad in ("0", "49", "x"):
+    r = subprocess.run([sys.executable, str(HELPER), "gpu-log", "--hours", bad],
+                       capture_output=True, text=True)
+    check(f"gpu-log --hours {bad} exits 2", r.returncode == 2, r)
+r = subprocess.run([sys.executable, str(HELPER), "--json", "gpu-log", "--hours", "48"],
+                   capture_output=True, text=True)
+check("gpu-log --hours 48 is fine", r.returncode == 0 and "events" in json.loads(r.stdout), r)
+
+# the app id check
+A = eco.valid_app_id
+check("app id: reverse-DNS accepted", A("org.mozilla.firefox") and A("com.valvesoftware.Steam")
+      and A("org.gnome.Foo_Bar-x"))
+check("app id: the pattern itself refuses a trailing newline",
+      eco.APP_ID_RE.match("org.mozilla.firefox\n") is None)
+check("app id: junk refused", not (A("firefox") or A("a.b") or A("../../x.y.z") or A("org.a b.c")
+      or A("org.mozilla.firefox\n") or A("1org.a.b") or A("a." * 200 + "b.c") or A(None) or A(5)))
+
+# flatpak_app on a fake /proc
+procroot = ROOT / "proc"
+(procroot / "100" / "root").mkdir(parents=True)
+eco.PROC = str(procroot)
+(procroot / "100" / "root" / ".flatpak-info").write_text(
+    "[Application]\nname=org.mozilla.firefox\nruntime=x\n\n[Instance]\nname=ignored\n")
+check("flatpak_app: a normal file gives the app id",
+      eco.flatpak_app(100) == "org.mozilla.firefox", eco.flatpak_app(100))
+check("flatpak_app: no such process", eco.flatpak_app(101) is None)
+(procroot / "100" / "root" / ".flatpak-info").write_text("[Application]\nname=a%(b)s\n")
+check("flatpak_app: no interpolation, no crash", eco.flatpak_app(100) == "a%(b)s")
+(procroot / "100" / "root" / ".flatpak-info").write_text("garbage without sections")
+check("flatpak_app: not an ini file", eco.flatpak_app(100) is None)
+(procroot / "102" / "root").mkdir(parents=True)
+os.mkfifo(procroot / "102" / "root" / ".flatpak-info")
+t0 = time.time()
+check("flatpak_app: a FIFO gives None and does not block",
+      eco.flatpak_app(102) is None and time.time() - t0 < 2)
+(procroot / "103" / "root").mkdir(parents=True)
+(procroot / "103" / "target").write_text("[Application]\nname=org.evil.app.x\n")
+os.symlink(procroot / "103" / "target", procroot / "103" / "root" / ".flatpak-info")
+check("flatpak_app: a symlink gives None", eco.flatpak_app(103) is None)
+(procroot / "104" / "root").mkdir(parents=True)
+(procroot / "104" / "root" / ".flatpak-info").write_text(
+    "[Application]\n" + "x=" + "a" * 70000 + "\nname=org.late.app.id\n")
+check("flatpak_app: past 64 KiB is not read", eco.flatpak_app(104) is None)
+(procroot / "105" / "root").mkdir(parents=True)
+(procroot / "105" / "root" / ".flatpak-info").write_text(
+    "[Application]\nname=org.early.app.id\n" + "x=" + "a" * 70000 + "\n")
+check("flatpak_app: a huge file does not crash, the head still parses",
+      eco.flatpak_app(105) == "org.early.app.id", eco.flatpak_app(105))
+# a device node at the path must never be opened for reading
+(procroot / "106" / "root").mkdir(parents=True)
+(procroot / "106" / "root" / ".flatpak-info").write_text("[Application]\nname=org.dev.not.opened\n")
+real_open, real_fstat, opened, pfds = os.open, os.fstat, [], []
+
+
+def spy_open(path, flags, *a, **k):
+    fd = real_open(path, flags, *a, **k)
+    opened.append((str(path), flags))
+    if str(path).endswith("/106/root/.flatpak-info"):
+        pfds.append(fd)
+    return fd
+
+
+class FakeSt:
+    st_mode = stat.S_IFCHR | 0o600
+    st_dev, st_ino = 1, 2
+
+
+os.open = spy_open
+os.fstat = lambda fd: FakeSt() if fd in pfds else real_fstat(fd)
+try:
+    got = eco.flatpak_app(106)
+finally:
+    os.open, os.fstat = real_open, real_fstat
+check("flatpak_app: a device node is only looked at (O_PATH), never opened to read",
+      got is None and len(opened) == 1 and opened[0][1] & os.O_PATH, opened)
+cleanup()
+
+# ---------------------------------------------------------------------------
+# 25. holders for the Flatpak fix
+# ---------------------------------------------------------------------------
+print("\n\033[1m25. holders for the Flatpak fix\033[0m")
+fake_sysfs(BASE)
+P25 = ROOT / "proc"
+eco.PROC = str(P25)
+eco.FLATPAK_OVERRIDES = str(ROOT / "overrides")
+(ROOT / "overrides").mkdir()
+eco.dgpu_nodes = lambda: {"/dev/nvidia0", "/dev/dri/card1"}
+eco.dgpu_connectors = lambda enabled_only=False: []
+
+
+def fake_proc(pid, comm, node="/dev/nvidia0", app=None, maps=None, mesa=False, start=1000):
+    d = P25 / str(pid)
+    (d / "fd").mkdir(parents=True, exist_ok=True)
+    os.symlink(node, d / "fd" / "5")
+    (d / "comm").write_text(comm + "\n")
+    (d / "stat").write_text(f"{pid} ({comm}) S 1 " + " ".join(["0"] * 17) + f" {start} 0\n")
+    (d / "root").mkdir(exist_ok=True)
+    if app:
+        (d / "root" / ".flatpak-info").write_text(f"[Application]\nname={app}\n")
+    if maps is not None:
+        (d / "maps").write_text(maps)
+    if mesa:
+        m = d / "root" / eco.MESA_EGL_VENDOR.lstrip("/")
+        m.parent.mkdir(parents=True, exist_ok=True)
+        m.write_text("{}")
+
+
+(P25).mkdir()
+(P25 / "stat").write_text("cpu 1 2 3\nbtime 1700000000\n")
+fake_proc(4241, "firefox", node="/dev/dri/card1")        # card node only: not awake
+fake_proc(4242, "firefox", app="org.mozilla.firefox", mesa=True,
+          maps="7f00-7f01 r-xp 0 0 0 /usr/lib/libEGL_nvidia.so.0\n")
+fake_proc(4300, "htop", maps="7f00-7f01 r-xp 0 0 0 /usr/lib/libc.so\n")
+fake_proc(4400, "mystery")                                 # no maps file: unreadable
+check("maps_have: found", eco.maps_have(4242, "libEGL_nvidia") is True)
+check("maps_have: not found", eco.maps_have(4300, "libEGL_nvidia") is False)
+check("maps_have: unreadable is None", eco.maps_have(4400, "libEGL_nvidia") is None)
+check("proc_started: epoch seconds from stat and btime",
+      eco.proc_started(4242) == 1700000000 + 1000 // os.sysconf("SC_CLK_TCK"))
+check("proc_started: no such process", eco.proc_started(9999) is None)
+
+holders = eco.gpu_holders()
+fx = next(x for x in holders if x["name"] == "firefox")
+check("awake pid wins for the name", fx["pid"] == 4242 and fx["awake"] and fx["count"] == 2, fx)
+
+procs = [(4242, "/app/lib/firefox/firefox", "C")]
+h = eco.enrich_holder(dict(fx), procs)
+check("flatpak holder enriched", h["app"] == "org.mozilla.firefox" and h["egl_nvidia"] is True
+      and h["has_context"] is True and h["mesa_egl"] == eco.MESA_EGL_VENDOR, h)
+check("no context: has_context False", eco.enrich_holder(dict(fx), [])["has_context"] is False)
+hn = next(x for x in holders if x["name"] == "htop")
+n = eco.enrich_holder(dict(hn), [])
+check("native holder: app None, no override key", n["app"] is None and n["egl_override"] is None
+      and n["mesa_egl"] is None and n["egl_nvidia"] is False, n)
+a = eco.enrich_holder(dict(fx), None)
+check("procs None: has_context None", a["has_context"] is None)
+u = eco.enrich_holder(dict(next(x for x in holders if x["name"] == "mystery")), [])
+check("unreadable maps: egl None", u["egl_nvidia"] is None)
+na = eco.enrich_holder({"pid": 4241, "name": "firefox", "awake": False}, [])
+check("not awake: every key None", all(na[k] is None for k in
+      ("app", "has_context", "egl_nvidia", "mesa_egl", "egl_override", "started")), na)
+check("started is an int", isinstance(h["started"], int))
+
+# the override file
+OV = ROOT / "overrides" / "org.mozilla.firefox"
+check("no override file: False", eco.egl_override_set("org.mozilla.firefox") is False)
+OV.write_text("[Context]\nsockets=x11;\n\n[Environment]\n__EGL_VENDOR_LIBRARY_FILENAMES=/x\n")
+check("override read back", eco.egl_override_set("org.mozilla.firefox") is True)
+OV.write_text("[Environment]\n__EGL_VENDOR_LIBRARY_FILENAMES=/x\n[Context]\n"
+              "unset-environment=A;__EGL_VENDOR_LIBRARY_FILENAMES;\n")
+check("unset in [Context]: not set", eco.egl_override_set("org.mozilla.firefox") is False)
+OV.write_text("[Environment]\nother=1\n")
+check("other variable only: False", eco.egl_override_set("org.mozilla.firefox") is False)
+OV.write_text("garbage")
+check("garbage file: False", eco.egl_override_set("org.mozilla.firefox") is False)
+check("bad id never touches the disk", eco.egl_override_set("../../etc/passwd") is False)
+(ROOT / "overrides" / "org.big.app.x").write_text(
+    "[Context]\nx=" + "a" * 70000 + "\n[Environment]\n__EGL_VENDOR_LIBRARY_FILENAMES=/x\n")
+check("override past 64 KiB is not read", eco.egl_override_set("org.big.app.x") is False)
+h2 = eco.enrich_holder(dict(fx), procs)
+check("override key on an app", h2["egl_override"] is False, h2)
+
+# dgpu_info: asleep touches nothing, awake enriches
+eco.gpu_query = lambda: None
+RUNS.calls.clear()
+info = eco.dgpu_info(deep=True)
+a = next(x for x in info["holders"] if x["name"] == "firefox")
+check("asleep: has_context None, nvidia-smi not run",
+      a["has_context"] is None and not RUNS.ran("nvidia-smi"), a)
+rt = pathlib.Path(eco.DGPU) / "power" / "runtime_status"
+rt.write_text("active")
+eco.gpu_processes = lambda: procs
+info = eco.dgpu_info(deep=True)
+a = next(x for x in info["holders"] if x["name"] == "firefox")
+check("awake: holder enriched in dgpu_info", a["app"] == "org.mozilla.firefox"
+      and a["has_context"] is True, a)
+rt.write_text("suspended")
+
+
+# gpu-fix
+def fix(action, app):
+    RUNS.calls.clear()
+    return capture(eco.cmd_gpu_fix, argparse.Namespace(json=True, action=action, app=app))
+
+
+FF = "org.mozilla.firefox"
+RUNS.replies[("flatpak", "info")] = (0, "", "")
+r = fix("set", FF)
+check("set runs the override", RUNS.ran("flatpak", "override", "--user",
+      "--env=__EGL_VENDOR_LIBRARY_FILENAMES=" + eco.MESA_EGL_VENDOR, FF) != [] and r["ok"] is True, r)
+check("gpu-fix reply keys", set(r) == {"ok", "reason", "app", "override"} and r["app"] == FF, r)
+r = fix("undo", FF)
+check("undo unsets", RUNS.ran("flatpak", "override", "--user",
+      "--unset-env=__EGL_VENDOR_LIBRARY_FILENAMES", FF) != [] and r["ok"] is True, r)
+RUNS.replies[("flatpak", "info")] = (1, "", "not installed")
+r = fix("set", FF)
+check("not installed: ok false, no override", r["ok"] is False and r["reason"]
+      and not RUNS.ran("flatpak", "override"), r)
+RUNS.replies[("flatpak", "info")] = (0, "", "")
+RUNS.replies[("flatpak", "override")] = (1, "", "boom")
+r = fix("set", FF)
+check("override failing: ok false with reason", r["ok"] is False and "boom" in r["reason"], r)
+del RUNS.replies[("flatpak", "override")]
+
+
+def code_of(bad, action="set"):
+    RUNS.calls.clear()
+    return eco.cmd_gpu_fix(argparse.Namespace(json=True, action=action, app=bad))
+
+
+for bad in ("org.foo.bar; rm -rf ~", "--reset", "-x.y.z", "org.mozilla", "org.9x.app",
+            "a.b." + "c" * 252, "org.mozilla.firefox\n"):
+    with contextlib.redirect_stderr(_io.StringIO()):
+        c = code_of(bad)
+    check(f"bad id {bad[:12]!r}: exit 2, nothing run", c == 2 and not RUNS.ran("flatpak"), c)
+for bad in ("org.foo.bar; rm -rf ~", "--reset", "-x.y.z", "org.9x.app"):
+    r = subprocess.run([sys.executable, str(HELPER), "--json", "gpu-fix", "set", bad],
+                       capture_output=True, text=True)
+    check(f"cli bad id {bad[:12]!r}: exit 2", r.returncode == 2, r)
+r = subprocess.run([sys.executable, str(HELPER), "--json", "gpu-fix", "set", FF],
+                   capture_output=True, text=True, env={**os.environ, "PKEXEC_UID": "1000"})
+check("under pkexec: exit 2", r.returncode == 2, r)
+real_geteuid = eco.os.geteuid
+eco.os.geteuid = lambda: 0
+sys_argv = sys.argv
+sys.argv = ["ecomode", "--json", "gpu-fix", "set", FF]
+RUNS.calls.clear()
+try:
+    with contextlib.redirect_stderr(_io.StringIO()):
+        c = eco.main()
+finally:
+    eco.os.geteuid = real_geteuid
+    sys.argv = sys_argv
+check("as root: exit 2, nothing run", c == 2 and not RUNS.ran("flatpak"), c)
+cleanup()
+
+# ---------------------------------------------------------------------------
+# 26. fix wave (2026-11-28)
+# ---------------------------------------------------------------------------
+print("\n\033[1m26. fix wave\033[0m")
+fake_sysfs(BASE)
+
+# /proc text that is not UTF-8 never raises (the root sampler reads names).
+bad = ROOT / "badcomm"
+bad.write_bytes(b"caf\xe9\xff\n")
+check("read_path: undecodable bytes are replaced, not raised",
+      eco.read_path(str(bad)) == "caf\ufffd\ufffd", eco.read_path(str(bad)))
+P26 = ROOT / "proc26"
+(P26 / "77" / "fd").mkdir(parents=True)
+os.symlink("/dev/nvidia0", P26 / "77" / "fd" / "3")
+(P26 / "77" / "comm").write_bytes(b"\xffgame\n")
+(P26 / "77" / "stat").write_bytes(b"77 (\xffgame) S 1 0\n")
+real_proc, real_nodes = eco.PROC, eco.dgpu_nodes
+eco.PROC = str(P26)
+eco.dgpu_nodes = lambda: {"/dev/nvidia0"}
+try:
+    hs = eco.gpu_holders()
+    ok = len(hs) == 1 and hs[0]["name"] == "\ufffdgame"
+except Exception as e:      # noqa: BLE001 - the point is that nothing raises
+    ok, hs = False, repr(e)
+check("a holder with a non-UTF-8 name is listed, not raised", ok, hs)
+eco.PROC, eco.dgpu_nodes = real_proc, real_nodes
+
+# History: a line from a later format (more fields) still reads.
+check("history: 9 fields read as the first 7",
+      eco.parse_history_line("100 67 0 i D - m 5 x\n") == [100, 67, False, "inhibit-charge", "Discharging", None, "max"])
+check("history: 6 fields still read", eco.parse_history_line("100 67 0 i D -\n")[6] is None)
+
+# The Battery care loop survives a failing mode read.
+fake_battery(capacity=60)
+real_cm = eco.current_mode
+
+
+def broken_mode():
+    raise RuntimeError("state file in a bad way")
+
+
+eco.current_mode = broken_mode
+try:
+    lp = eco.history_point(5000, snap(60, ac=False, status="Discharging"), "start", "eco")
+    ok = True
+except Exception as e:      # noqa: BLE001
+    ok, lp = False, repr(e)
+eco.current_mode = real_cm
+check("history_point: current_mode() raising does not end the round", ok, lp)
+check("... the line is written without a power mode, the last one kept",
+      ok and lp == "eco" and eco.history_read(0)[-1][:2] == [5000, 60]
+      and eco.history_read(0)[-1][6] is None, eco.history_read(0))
+
+# Eco's "was X": the value each knob had before Eco, when one value.
+capture(eco.cmd_on, args(level="deep"))
+st = capture(eco.cmd_status, args())
+k1 = next(k for k in st["knobs"] if k["id"] == "rapl_pl1")
+check("saved_human: the prior value, humanized", k1["saved_human"] == "55 W"
+      and k1["saved"] and k1["current_human"] == "25 W", k1)
+check("saved_human on every knob", all("saved_human" in k for k in st["knobs"]))
+st_ = eco.load_state()
+paths = list(st_["knobs"]["rapl_pl1"])
+st_["knobs"]["rapl_pl1"] = {paths[0]: "55000000", paths[0] + ".other": "45000000"}
+eco.save_state(st_)
+st = capture(eco.cmd_status, args())
+k1 = next(k for k in st["knobs"] if k["id"] == "rapl_pl1")
+check("saved_human: paths that disagree give null", k1["saved_human"] is None, k1)
+st_["knobs"]["rapl_pl1"] = {paths[0]: None}
+eco.save_state(st_)
+k1 = next(k for k in capture(eco.cmd_status, args())["knobs"] if k["id"] == "rapl_pl1")
+check("saved_human: an unread prior value gives null", k1["saved_human"] is None, k1)
+capture(eco.cmd_off, args())
+k1 = next(k for k in capture(eco.cmd_status, args())["knobs"] if k["id"] == "rapl_pl1")
+check("saved_human: null with Eco off", k1["saved"] is None and k1["saved_human"] is None, k1)
+
+# Flatpak overrides: where they are, and which keep an app on Mesa.
+real_ov = eco.FLATPAK_OVERRIDES
+eco.FLATPAK_OVERRIDES = None
+saved_env = {k: os.environ.get(k) for k in ("FLATPAK_USER_DIR", "XDG_DATA_HOME")}
+for k in saved_env:
+    os.environ.pop(k, None)
+check("overrides dir: ~/.local/share/flatpak/overrides by default",
+      eco.flatpak_overrides_dir() == os.path.expanduser("~/.local/share/flatpak/overrides"))
+os.environ["XDG_DATA_HOME"] = "/xdg/data"
+check("overrides dir: $XDG_DATA_HOME/flatpak/overrides",
+      eco.flatpak_overrides_dir() == "/xdg/data/flatpak/overrides", eco.flatpak_overrides_dir())
+os.environ["XDG_DATA_HOME"] = "relative/data"
+check("overrides dir: a relative $XDG_DATA_HOME is ignored",
+      eco.flatpak_overrides_dir() == os.path.expanduser("~/.local/share/flatpak/overrides"))
+os.environ["FLATPAK_USER_DIR"] = "/fp/user"
+check("overrides dir: $FLATPAK_USER_DIR/overrides first",
+      eco.flatpak_overrides_dir() == "/fp/user/overrides", eco.flatpak_overrides_dir())
+OVD = ROOT / "fpuser" / "overrides"
+OVD.mkdir(parents=True)
+os.environ["FLATPAK_USER_DIR"] = str(ROOT / "fpuser")
+SET = "[Environment]\n__EGL_VENDOR_LIBRARY_FILENAMES=/x\n"
+(OVD / "org.telegram.desktop").write_text(SET)
+(OVD / "org.mozilla.firefox").write_text(SET)
+(OVD / "com.valvesoftware.Steam").write_text("[Context]\nshared=network;\n")
+(OVD / "org.unset.app").write_text(SET + "[Context]\nunset-environment=__EGL_VENDOR_LIBRARY_FILENAMES;\n")
+(OVD / "global").write_text(SET)
+(OVD / "bad id; rm").write_text(SET)
+os.mkfifo(OVD / "org.fifo.app")
+check("egl_override_set follows the same dir", eco.egl_override_set("org.telegram.desktop") is True)
+check("egl_overrides: the valid ids whose override sets the variable, sorted",
+      eco.egl_overrides() == ["org.mozilla.firefox", "org.telegram.desktop"], eco.egl_overrides())
+check("a FIFO among them is skipped, not waited on", eco.egl_override_set("org.fifo.app") is False)
+for k, v in saved_env.items():
+    os.environ.pop(k, None)
+    if v is not None:
+        os.environ[k] = v
+eco.FLATPAK_OVERRIDES = str(OVD)
+check("FLATPAK_OVERRIDES set: that dir", eco.flatpak_overrides_dir() == str(OVD))
+st = capture(eco.cmd_status, args(deep=True))
+check("status --deep lists them under dgpu.egl_overrides",
+      st["dgpu"]["egl_overrides"] == ["org.mozilla.firefox", "org.telegram.desktop"], st["dgpu"])
+st = capture(eco.cmd_status, args())
+check("plain status: no scan", "egl_overrides" not in st["dgpu"], st["dgpu"])
+eco.FLATPAK_OVERRIDES = str(ROOT / "nothing-here")
+check("no overrides dir: an empty list", eco.egl_overrides() == [])
+eco.FLATPAK_OVERRIDES = real_ov
 cleanup()
 
 # ---------------------------------------------------------------------------

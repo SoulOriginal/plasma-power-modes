@@ -18,6 +18,10 @@ Item {
     readonly property bool gpuShown: root.showWatts && root.wattsGpu
                                      && Modes.gpuWatts(root.watts, compact.nowSec) !== null
 
+    // A vertical or narrow panel has no room for text: the glyph stands alone.
+    readonly property bool labelFits: horizontal
+        || parent.width >= Math.round(cellH * 0.7) + labelText.implicitWidth + Kirigami.Units.smallSpacing * 2
+
     Layout.preferredWidth: horizontal ? row.implicitWidth + Kirigami.Units.smallSpacing * 2
                                       : parent.width
     Layout.preferredHeight: horizontal ? parent.height
@@ -47,21 +51,20 @@ Item {
             NumberAnimation { duration: Kirigami.Units.shortDuration }
         }
 
-        Rectangle {
-            implicitWidth: Math.round(compact.cellH * 0.4)
-            implicitHeight: implicitWidth
-            radius: implicitWidth / 2
+        ModeGlyph {
+            mode: compact.label.mode
+            color: compact.label.color === "error" ? Kirigami.Theme.negativeTextColor
+                 : Modes.palette(Kirigami.Theme.backgroundColor.hslLightness < 0.5)[compact.label.mode]
+            implicitWidth: Math.round(compact.cellH * 0.7)
             opacity: compact.label.dim ? 0.5 : 1.0
-            color: compact.label.color === "error" ? "#f44336"
-                 : compact.label.color === "eco" ? "#4caf50"
-                 : compact.label.color === "max" ? "#ff9800"
-                 : "#78909c"
-            border.color: Qt.darker(color, 1.4)
-            border.width: 1
         }
 
         Text {
             id: labelText
+            // Mode names and watts only, but the text still comes off a
+            // process state: never rich text.
+            textFormat: Text.PlainText
+            visible: compact.labelFits
             text: compact.label.text
             color: Kirigami.Theme.textColor
             font.pixelSize: Math.round(compact.cellH * 0.45)
@@ -78,7 +81,7 @@ Item {
     TextMetrics {
         id: widest
         font: labelText.font
-        // "CPU·GPU" while the GPU's draw is shown, CPU alone otherwise.
-        text: compact.gpuShown ? "188·88W" : "888W"
+        // "CPU · GPU" while the GPU's draw is shown, CPU alone otherwise.
+        text: compact.gpuShown ? "188 W \u00b7 88 W" : "888 W"
     }
 }

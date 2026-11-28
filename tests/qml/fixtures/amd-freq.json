@@ -1,0 +1,200 @@
+{
+ "status": {
+  "on": true,
+  "since": -1800,
+  "level": "deep",
+  "max_pct": 40,
+  "ppd_profile": "power-saver",
+  "cpu_avg_mhz": 1700,
+  "cpu": {
+   "pl1_w": null,
+   "pl2_w": null,
+   "mmio_pl1_w": null,
+   "mmio_pl2_w": null,
+   "eff_pl1_w": null,
+   "eff_pl2_w": null,
+   "model": "Ryzen 9 8940HX",
+   "tjmax_c": 100,
+   "throttle_count": null,
+   "throttle_ms": null
+  },
+  "cpu_eco": "freq",
+  "dgpu": {
+   "present": true,
+   "runtime_status": "suspended",
+   "control": "auto",
+   "suspended_ms": 43306704,
+   "active_ms": 35790203,
+   "displays": [],
+   "caps": null,
+   "holders": [],
+   "gpu": null,
+   "power_w": null,
+   "powerd": false,
+   "deep": true,
+   "holders_complete": false
+  },
+  "gpu_caps_target": null,
+  "power_before": 14.07,
+  "power_after": 14.85,
+  "knobs": [
+    {"id": "max_pct", "label": "CPU ceiling", "current": "40", "current_human": "40%", "eco_target": "40", "eco_target_human": "40%", "at_eco": true, "managed": false, "in_level": true, "risk": "low", "desc": "Caps the maximum P-state as a percent of the highest turbo P-state - not of base clock. Base clock is 2200/5200 = 42%, so any value at or below 42 already subsumes disabling Turbo Boost. Deep uses the configured ceiling, deepest at most 30%.", "saved": {"/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq": "5300000"}},
+    {"id": "dgpu_pm", "label": "dGPU runtime PM", "current": "auto", "current_human": "auto", "eco_target": "auto", "eco_target_human": "auto", "at_eco": true, "managed": false, "in_level": true, "risk": "low", "desc": "Lets the discrete GPU enter runtime suspend (D3cold) when idle. Only effective while no process holds /dev/nvidia*.", "saved": {"/sys/bus/pci/devices/0000:01:00.0/power/control": "auto"}},
+    {"id": "epp", "label": "Energy perf preference", "current": "power", "current_human": "power", "eco_target": null, "eco_target_human": null, "at_eco": false, "managed": true, "in_level": false, "risk": "-", "desc": "Managed by power-profiles-daemon. Shown for visibility only.", "saved": null},
+    {"id": "governor", "label": "CPU governor", "current": "powersave", "current_human": "powersave", "eco_target": null, "eco_target_human": null, "at_eco": false, "managed": true, "in_level": false, "risk": "-", "desc": "Managed by power-profiles-daemon.", "saved": null},
+    {"id": "platform_profile", "label": "Platform profile", "current": "low-power", "current_human": "low-power", "eco_target": null, "eco_target_human": null, "at_eco": false, "managed": true, "in_level": false, "risk": "-", "desc": "Managed by power-profiles-daemon.", "saved": null}
+  ],
+  "mode": "eco",
+  "max_supported": true,
+  "max_unsupported_reason": null,
+  "max": null,
+  "max_last": null,
+  "gpu_boost": false,
+  "fans": {
+   "available": true,
+   "rpm": [3100, 3400],
+   "pwm_enable": "2",
+   "auto_writable": false,
+   "zeroes_fans": false,
+   "full_speed_ok": true,
+   "full_speed_blocked": null
+  },
+  "pkg_temp_c": 61,
+  "on_ac": true,
+  "battery": {
+   "name": "BAT1",
+   "status": "Not charging",
+   "capacity": 80,
+   "energy_wh": 53.0,
+   "full_wh": 66.5,
+   "design_wh": 83.0,
+   "health_pct": 80,
+   "cycles": null,
+   "minutes_left": null,
+   "charge_mode": "inhibit-charge",
+   "charge_supported": true,
+   "limit": {
+    "enabled": true,
+    "stop": 80,
+    "log": true
+   },
+   "limit_stop": 80,
+   "limit_log": true
+  },
+  "board": "8E35",
+  "wifi": {
+   "iw": true,
+   "interfaces": [
+     {"name": "wlo1", "power_save": true}
+   ]
+  },
+  "fan_stall": null
+ },
+ "watts": {
+  "cpu_w": 22.1,
+  "battery_w": null,
+  "cpu_limit": null,
+  "gpu": {
+   "state": "suspended"
+  },
+  "temp_c": 61,
+  "at": 0,
+  "interval": 3
+ },
+ "wattsRing": [
+   {"cpu_w": 16.5, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -585, "interval": 3},
+   {"cpu_w": 23.1, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -570, "interval": 3},
+   {"cpu_w": 20.8, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -555, "interval": 3},
+   {"cpu_w": 21.4, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -540, "interval": 3},
+   {"cpu_w": 21.1, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -525, "interval": 3},
+   {"cpu_w": 17.1, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -510, "interval": 3},
+   {"cpu_w": 22.4, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -495, "interval": 3},
+   {"cpu_w": 16.1, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -480, "interval": 3},
+   {"cpu_w": 16.6, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -465, "interval": 3},
+   {"cpu_w": 16.5, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -450, "interval": 3},
+   {"cpu_w": 23.5, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -435, "interval": 3},
+   {"cpu_w": 20.0, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -420, "interval": 3},
+   {"cpu_w": 23.4, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -405, "interval": 3},
+   {"cpu_w": 18.9, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -390, "interval": 3},
+   {"cpu_w": 20.3, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -375, "interval": 3},
+   {"cpu_w": 14.3, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -360, "interval": 3},
+   {"cpu_w": 15.5, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -345, "interval": 3},
+   {"cpu_w": 21.5, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -330, "interval": 3},
+   {"cpu_w": 14.4, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -315, "interval": 3},
+   {"cpu_w": 17.6, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -300, "interval": 3},
+   {"cpu_w": 19.7, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -285, "interval": 3},
+   {"cpu_w": 22.6, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -270, "interval": 3},
+   {"cpu_w": 22.4, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -255, "interval": 3},
+   {"cpu_w": 17.3, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -240, "interval": 3},
+   {"cpu_w": 18.2, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -225, "interval": 3},
+   {"cpu_w": 14.8, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -210, "interval": 3},
+   {"cpu_w": 17.6, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -195, "interval": 3},
+   {"cpu_w": 22.6, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -180, "interval": 3},
+   {"cpu_w": 23.4, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -165, "interval": 3},
+   {"cpu_w": 14.4, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -150, "interval": 3},
+   {"cpu_w": 17.8, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -135, "interval": 3},
+   {"cpu_w": 19.2, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -120, "interval": 3},
+   {"cpu_w": 17.1, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -105, "interval": 3},
+   {"cpu_w": 23.6, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -90, "interval": 3},
+   {"cpu_w": 19.2, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -75, "interval": 3},
+   {"cpu_w": 17.9, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -60, "interval": 3},
+   {"cpu_w": 18.5, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -45, "interval": 3},
+   {"cpu_w": 14.1, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -30, "interval": 3},
+   {"cpu_w": 14.3, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": -15, "interval": 3},
+   {"cpu_w": 22.1, "battery_w": null, "cpu_limit": null, "gpu": {"state": "suspended"}, "temp_c": 61, "at": 0, "interval": 3}
+ ],
+ "chargeHistory": {
+  "now": 0,
+  "hours": 24,
+  "stop": 80,
+  "resume": 75,
+  "log": true,
+  "enabled": true,
+  "points": [
+    [-84600, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-81000, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-77400, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-73800, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-70200, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-66600, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-63000, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-59400, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-55800, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-52200, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-48600, 71, false, "auto", "Discharging", null, "eco"],
+    [-45000, 62, false, "auto", "Discharging", null, "eco"],
+    [-41400, 53, false, "auto", "Discharging", null, "eco"],
+    [-37800, 70, true, "auto", "Charging", null, "eco"],
+    [-34200, 80, true, "auto", "Charging", null, "eco"],
+    [-30600, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-27000, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-23400, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-19800, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-16200, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-12600, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-9000, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-5400, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-1800, 80, true, "inhibit-charge", "Not charging", null, "eco"],
+    [-60, 80, true, "inhibit-charge", "Not charging", null, "eco"]
+  ],
+  "health": [
+    [-2592000, 66.9, 83.0],
+    [-86400, 66.53, 83.0]
+  ],
+  "sleeps": [
+    [-50000, 80, true, "inhibit-charge", "Not charging", "sleep", "eco"],
+    [-20000, 80, true, "inhibit-charge", "Not charging", "wake", "eco"]
+  ]
+ },
+ "gpuLog": {
+  "now": 0,
+  "boot": -115543,
+  "recording": true,
+  "events": [
+    {"t": -40000, "awake": true, "start": true, "holders": [{"pid": 3120, "name": "firefox"}]},
+    {"t": -36000, "awake": false},
+    {"t": -2160, "awake": true, "holders": [{"pid": 3120, "name": "firefox"}]},
+    {"t": -1080, "awake": false}
+  ]
+ }
+}

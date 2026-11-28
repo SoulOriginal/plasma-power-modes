@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import QtQuick
-import QtQuick.Layouts
 import org.kde.plasma.plasmoid
 import org.kde.plasma.plasma5support as Plasma5Support
 import "."
@@ -16,12 +15,21 @@ PlasmoidItem {
     // Older helpers report no `mode`; fall back to the Eco flag they have.
     readonly property string mode: status.mode || (status.on === true ? "eco" : "normal")
     property bool busy: false
+    // The mode being switched to while busy (the popup shows it); lastTarget
+    // stays after a failure for "Try again".
+    property string pendingMode: ""
+    property string lastTarget: ""
+    onBusyChanged: if (!busy) pendingMode = ""
     // Two slots, so that a refresh cannot wipe what an action reported: every
     // action ends with a refresh, and opening the popup refreshes too. An
     // action's error stays until the next action starts or the popup closes;
     // statusError is set and cleared by refresh() alone.
     property string actionError: ""
     property string statusError: ""
+    // For the alert's "Nothing changed": the mode a failed switch started
+    // from, and whether any step of it went through before it failed.
+    property string actionFrom: ""
+    property bool actionPartial: false
     readonly property string lastError: actionError || statusError
     property var lastTest: null
     // Why Max runs without Dynamic Boost, from its last start.
@@ -114,6 +122,10 @@ PlasmoidItem {
         runner.connectSource(cmd)
     }
 
+    // When the last status read with --deep came in (ms): the popup tells an
+    // old one, left from an earlier opening, from this opening's own.
+    property real deepAt: 0
+
     // ── State polling ────────────────────────────────────────────────────────
     // The routine poll is deliberately cheap: sysfs reads only. The --deep
     // query walks /proc and calls nvidia-smi, which *wakes the dGPU* - so it
@@ -126,7 +138,9 @@ PlasmoidItem {
                 return
             }
             try {
-                status = JSON.parse(out)
+                const st = JSON.parse(out)
+                if (deep) deepAt = Date.now()
+                status = st
                 statusError = ""
                 // Kept for the settings page, which has no status of its own.
                 const cpuEco = status.cpu_eco || ""
@@ -157,6 +171,9 @@ PlasmoidItem {
     function setMode(target, force) {
         if (busy) return
         if (target === "eco" || target === "max") Plasmoid.configuration.lastMode = target
+        pendingMode = target
+        lastTarget = target
+        actionFrom = mode
         const cmds = Modes.commandsFor(mode, target, {
             helper: helper, maxHelper: maxHelper, level: level,
             maxPct: maxPct, fans: fansMode, gpuBoost: gpuBoost, status: status,
@@ -222,9 +239,50 @@ PlasmoidItem {
     // The chart's history: read only while the popup is open and the log is
     // on - one small file, no root, once a minute.
     property var chargeHistory: null
-    property int chargeHours: 24
-    readonly property bool chargeLogOn: !!(status.battery && status.battery.limit
-                                           && status.battery.limit_log)
+    readonly property int chargeHours: Plasmoid.configuration.chargeRange === 168 ? 168 : 24
+
+    function setChargeRange(h) {
+        Plasmoid.configuration.chargeRange = h === 168 ? 168 : 24
+    }
+
+    // Open sections of the popup, remembered between openings.
+    readonly property var openSections: Modes.openSet(Plasmoid.configuration.openSections)
+
+    function toggleSection(id) {
+        Plasmoid.configuration.openSections = Modes.toggleOpen(Plasmoid.configuration.openSections, id)
+    }
+
+    // Per-app GPU override (no root: the helper edits the user's own files).
+    function setGpuFix(action, appId) {
+        if (busy) return
+        const c = Modes.gpuFixCommand(helper, action, appId)
+        if (c) runSequence([c])
+    }
+
+    // What kept the dGPU awake, from the helper's log; read only while the
+    // popup is open, once a minute and when the GPU changes state.
+    property var gpuLog: null
+    readonly property string dgpuState: status.dgpu ? status.dgpu.runtime_status : ""
+
+    function refreshGpuLog() {
+        runCmd(Modes.GPU_LOG_COMMAND(helper), function(code, out, err) {
+            if (code !== 0) return
+            try { gpuLog = JSON.parse(out) } catch (e) {}
+        })
+    }
+
+    onDgpuStateChanged: if (expanded) refreshGpuLog()
+
+    Timer {
+        interval: 60000
+        running: root.expanded
+        repeat: true
+        triggeredOnStart: true
+        onTriggered: root.refreshGpuLog()
+    }
+    // With Battery care off the log records nothing new, but the week it
+    // kept still draws.
+    readonly property bool chargeLogOn: !!(status.battery && status.battery.limit_log)
 
     function refreshChargeHistory() {
         if (!chargeLogOn) {
@@ -299,6 +357,7 @@ PlasmoidItem {
         runCmd(helper + " --json status --level " + level + deep, function(code, out, err) {
             let st = null
             try { st = JSON.parse(out) } catch (e) { return }
+            if (deep) deepAt = Date.now()
             status = st
             const target = follow ? Modes.followTarget(kdeProfile, st)
                                   : (st.mode === "eco" ? "eco" : null)
@@ -316,11 +375,16 @@ PlasmoidItem {
 
     // Runs privileged commands one after another and stops at the first
     // failure, so "max off, then eco on" never leaves both half-applied.
-    function runSequence(cmds) {
+    // `step`: how many commands of the sequence went through already.
+    function runSequence(cmds, step) {
+        step = step || 0
         if (cmds.length === 0) {
+            pendingMode = ""   // nothing to run, so busy never changes
             refresh()
             return
         }
+        // An action that is not a mode switch has no mode to try again.
+        if (pendingMode === "") lastTarget = ""
         busy = true
         actionError = ""
         lastTest = null
@@ -329,6 +393,7 @@ PlasmoidItem {
             // pkexec returns 126/127 when the user dismisses the auth dialog.
             if (code === 126 || code === 127) {
                 busy = false
+                actionPartial = step > 0
                 actionError = "authentication cancelled"
                 refresh()
                 return
@@ -340,12 +405,16 @@ PlasmoidItem {
             else if (res && res.gpu_boost === true) gpuBoostError = ""
             if (!res || !res.ok) {
                 busy = false
+                // No JSON: what it did is unknown. Knobs Eco set or repaired,
+                // or a verdict on them, mean it wrote something.
+                actionPartial = step > 0 || !res || (res.applied || []).length > 0
+                    || (res.failed || []).length > 0 || (res.repaired || []).length > 0 || !!res.selftest
                 actionError = res ? describeFailure(res) : (err || ("exited " + code))
                 refresh()
                 return
             }
             if (cmds.length > 1) {
-                runSequence(cmds.slice(1))
+                runSequence(cmds.slice(1), step + 1)
             } else {
                 busy = false
                 refresh()
@@ -368,6 +437,7 @@ PlasmoidItem {
 
     function runSelfTest() {
         actionError = ""
+        lastTarget = ""
         runCmd(helper + " --json selftest", function(code, out, err) {
             try { lastTest = JSON.parse(out) } catch (e) { actionError = "selftest parse error" }
         })
@@ -397,7 +467,8 @@ PlasmoidItem {
         samplerBusy = true
         samplerSent = want
         actionError = ""
-        if (want === "off") watts = null
+        lastTarget = ""
+        if (want === "off") { watts = null; wattsRing = [] }
         runCmd("pkexec " + maxHelper + " --json watts "
                + (want === "off" ? "off" : "on --interval " + want),
                function(code, out, err) {
@@ -420,6 +491,9 @@ PlasmoidItem {
         }
     }
 
+    // The last RING_SECS of readings, for the watts chart; no extra process.
+    property var wattsRing: []
+
     function readWatts() {
         runCmd("cat " + wattsFile, function(code, out, err) {
             // A read still out when watts were switched off would bring back
@@ -429,7 +503,10 @@ PlasmoidItem {
                 watts = null
                 return
             }
-            try { watts = JSON.parse(out) } catch (e) { watts = null }
+            try {
+                watts = JSON.parse(out)
+                wattsRing = Modes.ringPush(wattsRing, watts, Modes.RING_SECS)
+            } catch (e) { watts = null }
         })
     }
 

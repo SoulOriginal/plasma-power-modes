@@ -1074,6 +1074,7 @@ def watts_entry(meter, interval, boottime, walltime, gpu=None):
     return {"cpu_w": watts, "battery_w": eco.battery_draw_w(),
             "cpu_limit": eco.cpu_limit_now(),
             "gpu": gpu.reading() if gpu is not None else None,
+            "temp_c": eco.pkg_temp_c(),
             "at": int(walltime), "interval": interval}
 
 
@@ -1091,24 +1092,79 @@ class GpuWatch:
     holds the GPU, which keeps it awake anyway. Who holds it is looked up
     every GPU_SCAN_SECS (a walk over /proc), and again as soon as the GPU
     wakes.
+
+    The wake log must not count time nobody watched as awake: a round more
+    than 3 x `interval` after the last one (the laptop slept, or the
+    sampler was stalled) first ends a logged awake period at that last
+    round with a `gap` line, and stop() ends one when the sampler exits.
     """
 
-    def __init__(self, clock=time.monotonic, scan_secs=GPU_SCAN_SECS):
+    def __init__(self, clock=time.monotonic, scan_secs=GPU_SCAN_SECS, wall=time.time,
+                 interval=None):
         self.clock = clock
+        self.wall = wall
         self.scan_secs = scan_secs
+        self.interval = interval          # None: no gap check
         self.last_scan = None
+        self.last_round = None            # wall time of the last reading()
         self.held = False
+        self.logged_awake = None          # None: nothing logged yet
+        self.logged_names = None
+
+    def log(self, awake, keepers=None):
+        """One line when the awake flag flipped or, while awake, when the set
+        of keepers changed. Process names only ever go through json.dumps."""
+        names = sorted(h["name"] for h in keepers) if awake else None
+        first = self.logged_awake is None
+        if not first and awake == self.logged_awake and names == self.logged_names:
+            return
+        t = int(self.wall())
+        rec = {"t": t, "awake": awake}
+        if awake:
+            shown = sorted(keepers, key=lambda h: h["name"])[:eco.GPU_LOG_MAX_HOLDERS]
+            rec["holders"] = [{"pid": h["pid"], "name": h["name"]} for h in shown]
+            if len(keepers) > len(shown):
+                rec["more"] = len(keepers) - len(shown)
+        if first:
+            rec["start"] = True
+        self.logged_awake, self.logged_names = awake, names
+        self._append(rec)
+
+    def _append(self, rec):
+        try:
+            eco.gpu_log_append(rec, rec["t"])
+        except Exception:       # a log problem never ends a sampler round
+            pass
+
+    def _end(self, t, why):
+        """End a logged awake period at `t`: why is "gap" or "stop"."""
+        if self.logged_awake:
+            self.logged_awake, self.logged_names = False, None
+            self._append({"t": int(t), "awake": False, why: True})
+
+    def stop(self):
+        """The sampler exits: nothing watches the card from now on."""
+        self._end(self.wall(), "stop")
 
     def reading(self):
+        now_wall = self.wall()
+        if (self.interval is not None and self.last_round is not None
+                and now_wall - self.last_round > 3 * self.interval):
+            self._end(self.last_round, "gap")
+            self.last_scan = None         # who holds it now: look again
+        self.last_round = now_wall
         status = eco.gpu_runtime()["status"]
         if status != "active":
             self.last_scan = None         # rescan the moment it wakes
             self.held = False
+            self.log(False)
             return {"state": status}
         now = self.clock()
         if self.last_scan is None or now - self.last_scan >= self.scan_secs:
             self.last_scan = now
-            self.held = bool(eco.keeps_awake(eco.gpu_holders(exclude={os.getpid()})))
+            keepers = eco.keeps_awake(eco.gpu_holders(exclude={os.getpid()}))
+            self.held = bool(keepers)
+            self.log(True, keepers)
         if not self.held:
             return {"state": "active", "held": False}
         q = eco.gpu_query() or {}
@@ -1607,7 +1663,7 @@ def cmd_watts_run(args):
     rng = eco.read_path(f"{eco.RAPL}/max_energy_range_uj")
     meter = WattMeter(int(rng) if rng and rng.isdigit() else None,
                       max_gap=3 * args.interval)
-    gpu = GpuWatch() if os.path.exists(eco.DGPU) else None
+    gpu = GpuWatch(interval=args.interval) if os.path.exists(eco.DGPU) else None
     session = SdLoginSession(args.uid)
 
     def on_term(_signum, _frame):
@@ -1627,6 +1683,8 @@ def cmd_watts_run(args):
             time.sleep(args.interval)
         return 0
     finally:
+        if gpu is not None:
+            gpu.stop()              # the wake log: nobody watches from here on
         # The temp file too: a SIGTERM can land between writing and renaming.
         for path in (eco.WATTS_FILE, eco.WATTS_FILE + ".tmp"):
             try:
