@@ -11,9 +11,10 @@ import org.kde.plasma.components as PC3
 //   show it (plus 8 px), never past the section's header. The user always
 //   wins: any other scroll (wheel, scrollbar, drag) stops it, and so does
 //   closing or hiding the section.
-// - The scrollbar's place is reserved even while it is hidden, so the bar
-//   appearing never narrows the column (captions would re-wrap and move every
-//   header below).
+// - The scrollbar floats over the column's right margin (its thin handle
+//   sits in the padding, clear of the content), so the bar appearing never
+//   narrows the column (captions would re-wrap and move every header below)
+//   and the margins match on both sides.
 // - The header of an open section sticks to the top (a copy drawn above the
 //   view) while the viewport's top is inside that section; a click on it
 //   collapses the section and lands its header at the top.
@@ -40,9 +41,6 @@ Item {
     id: acc
     default property alias content: column.data
     readonly property alias flickable: flick
-    // The width kept free for the scrollbar, so content above the view can
-    // line up with the column.
-    readonly property real gutter: scroll.leftPadding + scroll.rightPadding
     property real bottomInset: 0
     // The open section whose header the sticky copy shows, or null.
     readonly property SectionRow stickySection: {
@@ -215,13 +213,11 @@ Item {
         id: scroll
         anchors.fill: parent
         PC3.ScrollBar.horizontal.policy: PC3.ScrollBar.AlwaysOff
-        // The bar shows only while the content overflows (AsNeeded) and
-        // would narrow the view as it appears; its width is kept free all
-        // the time instead. An always-on bar would sit there with nothing to
-        // scroll when the content fits.
-        readonly property real gutter: Kirigami.Settings.isMobile ? 0 : PC3.ScrollBar.vertical.width
-        leftPadding: mirrored ? gutter : 0
-        rightPadding: mirrored ? 0 : gutter
+        // The bar shows only while the content overflows (AsNeeded). With
+        // no padding it floats over the content's right margin instead of
+        // narrowing the view as it appears.
+        leftPadding: 0
+        rightPadding: 0
 
         Flickable {
             id: flick

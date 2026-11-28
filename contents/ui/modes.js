@@ -150,12 +150,15 @@ function maxLine(st, nowSec) {
                    ? " (~" + Math.max(0, Math.round(m.settle_until - nowSec)) + " s)" : ""
         return "paused: fans returning to automatic" + left
     }
+    // The fan mode, not their speed: only the --deep status (popup open)
+    // reads the fans, so any speed here would be an old one.
     var parts = ["holding performance"]
-    if (m.fans_state === "max") parts.push("fans max")
+    var fans = FAN_MODES.indexOf(m.fans) >= 0 ? m.fans : null
+    if (m.fans_state === "max")
+        parts.push(fans && fans !== "max" ? "fans " + fans + ", full speed" : "fans max")
+    else if (fans) parts.push("fans " + fans)
     if (m.last_tick)
         parts.push("keep-alive " + Math.max(0, Math.round(nowSec - m.last_tick)) + " s ago")
-    var f = st.fans || {}
-    if (f.rpm && f.rpm.length) parts.push("fans " + f.rpm.join("/") + " RPM")
     if (st.pkg_temp_c !== null && st.pkg_temp_c !== undefined)
         parts.push(st.pkg_temp_c + " °C")
     var line = parts.join(" · ")
@@ -375,8 +378,12 @@ function heroBatteryLine(onAc, batteryW, minutesLeft) {
     return left ? s + ", " + left + " left" : s
 }
 
+// The hero chart's GPU legend, from the window's last record; with no record
+// in the last ten minutes it says nothing about the GPU (the GPU column, from
+// the status, may say it is awake).
 function chartLegendGpu(lastRec) {
-    var g = lastRec && lastRec.gpu
+    if (!lastRec) return "No fresh reading"
+    var g = lastRec.gpu
     return g && g.state === "active" ? "GPU" : "GPU asleep, no reading"
 }
 
@@ -572,7 +579,7 @@ function statusWithMax(st, max) {
     out.mode = "max"
     out.max = max
     var f = st.fans || {}
-    out.fans = { available: f.available, rpm: [], pwm_enable: null }
+    out.fans = { available: f.available, live: false, rpm: [], pwm_enable: null }
     // Whether full speed is offered does not change with Max.
     if (f.full_speed_ok !== undefined) out.fans.full_speed_ok = f.full_speed_ok
     if (f.full_speed_blocked !== undefined) out.fans.full_speed_blocked = f.full_speed_blocked
@@ -593,9 +600,11 @@ function chargeCommand(helper, on, stop, log) {
     return "pkexec " + helper + " --json charge on --stop " + s + l
 }
 
-// No root: the history file is world-readable.
-function chargeHistoryCommand(helper, hours) {
+// No root: the history file is world-readable. With gpuLog the GPU wake log
+// (gpu-log's answer for 24 h) comes with it, as "gpu_log".
+function chargeHistoryCommand(helper, hours, gpuLog) {
     return helper + " --json charge-history --hours " + (hours === 168 ? 168 : 24)
+        + (gpuLog === true ? " --gpu-log" : "")
 }
 
 // ── Wi-Fi power save ────────────────────────────────────────────────────────
@@ -805,6 +814,8 @@ function healthText(b) {
 // A row-to-row gap longer than this is unlogged (shutdown or logged off): it
 // counts as nothing and breaks lines and drains.
 var GAP_SECS = 2 * 3600 + 600
+// Before a service start the gap is the shutdown: a row counts an hour at most.
+var START_GAP_SECS = 3600
 
 // The usable rows: damaged ones (not a row, no time, no capacity) and rows
 // older than the one before them (clock set back) are dropped.
@@ -821,7 +832,8 @@ function batteryRows(points) {
 }
 
 // The history as spans { a, b, state, power, ac, capA, capB, nextAc }: what the
-// machine was doing from a to b. capB / nextAc are null where no row follows.
+// machine was doing from a to b. capB / nextAc are null where no row follows
+// or a boot cut the span.
 // "asleep" runs from a sleep row to the next wake/start (it may be long: the
 // gap rule does not apply), with ac null when AC changed meanwhile and held
 // when it went to sleep on AC without charging.
@@ -843,9 +855,14 @@ function batterySpans(points, now) {
             continue
         }
         var next = rows[i + 1], to = next ? next[0] : now
+        // The service writes a row at least hourly, so before its start (a
+        // boot) the last row is good for an hour at most: what follows was
+        // off, and no reading ends the span (it is drawn flat).
+        var cut = !!next && next[5] === "start" && next[0] - r[0] > START_GAP_SECS
+        if (cut) to = r[0] + START_GAP_SECS
         if (to <= r[0] || to - r[0] > GAP_SECS) continue
         out.push({ a: r[0], b: to, state: chargeState(r), power: power, ac: r[2],
-                   capA: r[1], capB: next ? next[1] : null, nextAc: next ? next[2] : null })
+                   capA: r[1], capB: next && !cut ? next[1] : null, nextAc: next && !cut ? next[2] : null })
     }
     return out
 }
@@ -1267,7 +1284,16 @@ function heatSub(st) {
         parts.push(d > 0 ? d + " °C below throttling." : "At the throttling point.")
     }
     if (fanDriverWarning(st) !== "") parts.push("Fans may stop after profile changes.")
+    // The only guard against 0 rpm under load where the driver can stop the
+    // fans: that it is gone shows without opening the section.
+    if (st.fan_stall && st.fan_stall.state === "unreadable") parts.push("Fan watch off until reboot.")
     return parts.join(" ")
+}
+
+// The Heat caption's height in lines: two where a warning joins the reading.
+function heatSubLines(st) {
+    st = st || {}
+    return fanDriverWarning(st) !== "" || (st.fan_stall && st.fan_stall.state === "unreadable") ? 2 : 1
 }
 
 // The share of the ring's records each limit was active in, biggest first.
@@ -1297,13 +1323,25 @@ function knobById(st, id) {
     return null
 }
 
+// The CPU's clock ceiling: intel_pstate's percent (max_pct) or, where there
+// is none (amd-pstate on a Ryzen), cpufreq's scaling_max_freq (max_freq).
+function ceilingKnob(st) {
+    return knobById(st, "max_pct") || knobById(st, "max_freq")
+}
+
+// A clock speed as the helper writes it ("2154 MHz"), or null.
+function mhzText(s) {
+    var m = /^\s*(\d+)\s*MHz\s*$/.exec(String(s === null || s === undefined ? "" : s))
+    return m ? m[1] + " MHz" : null
+}
+
 // The Limits section's value: PL1 on Intel, the clock ceiling on AMD.
 function limitsValue(st) {
     st = st || {}
     var c = st.cpu || {}
     if (st.cpu_eco === "freq") {
-        var k = knobById(st, "max_pct")
-        var p = k ? percentText(k.current_human) : null
+        var k = ceilingKnob(st)
+        var p = k ? percentText(k.current_human) || mhzText(k.current_human) : null
         return p !== null ? "Ceiling " + p : ""
     }
     var pl1 = num(c.eff_pl1_w) !== null ? c.eff_pl1_w : num(c.pl1_w)
@@ -1319,13 +1357,12 @@ function limitRows(st) {
         for (var p in saved || {}) return saved[p]
         return null
     }
-    function add(label, id, found) {
-        var k = knobById(st, id)
+    function add(label, k, found) {
         if (!k || !k.current_human) return
         var now = percentText(k.current_human) || k.current_human
         var without = now
         if (eco) {
-            var f = found(first(k.saved))
+            var f = found(first(k.saved), k)
             if (f !== null) without = f
         }
         rows.push({ label: label, now: now, without: without })
@@ -1334,11 +1371,15 @@ function limitRows(st) {
         var uw = Number(v)
         return v !== null && isFinite(uw) && uw > 0 ? Math.round(uw / 1000000) + " W" : null
     }
-    add("Sustained", "rapl_pl1", watts)
-    add("Bursts", "rapl_pl2", watts)
-    add("Clock ceiling", "max_pct", function(v) {
-        if (st.cpu_eco === "freq") return v !== null ? "100 %" : null
-        return v !== null ? percentText(v) : null
+    add("Sustained", knobById(st, "rapl_pl1"), watts)
+    add("Bursts", knobById(st, "rapl_pl2"), watts)
+    add("Clock ceiling", ceilingKnob(st), function(v, k) {
+        if (k.id === "max_pct") return v !== null ? percentText(v) : null
+        // max_freq: kHz. The helper says it when every CPU had the same.
+        var was = mhzText(k.saved_human)
+        if (was !== null) return was
+        var khz = Number(v)
+        return v !== null && isFinite(khz) && khz > 0 ? Math.round(khz / 1000) + " MHz" : null
     })
     return rows
 }
@@ -1395,15 +1436,23 @@ function errorTail(text) {
     return lines.length ? lines[lines.length - 1] : s.trim()
 }
 
-// The one alert the popup shows: an action error, else a status error, else
-// a fan stall that is going on. retry is for the action error with a known
-// target. "Nothing changed" is said only of a mode switch that touched
+// The one alert the popup shows: a fan stall that is going on, else an
+// action error, else a status error. retry is for the action error with a
+// known target. "Nothing changed" is said only of a mode switch that touched
 // nothing: o.partial when a step went through (max off before a failed eco
 // on, knobs Eco could set), and o.from, the mode it started from, when the
 // mode moved anyway.
 function alertFor(o) {
     o = o || {}
     var current = capitalised(o.mode)
+    // Released and unreadable are history: the Heat section shows them; the
+    // record stays in /run until a reboot.
+    var fs = o.st && o.st.fan_stall
+    var stall = fs && (fs.state === "checking" || fs.state === "stalled") ? fanStallText(o.st) : ""
+    if (stall) {
+        var text = stall.replace(/[;:] (.)/, function(_, c) { return ". " + c.toUpperCase() })
+        return { kind: "stall", retry: false, text: text + (/[.!?]$/.test(text) ? "" : ".") }
+    }
     if (o.actionError) {
         var reason = errorTail(o.actionError)
         // "Busy" reads "busy"; "RAPL", "NVIDIA" and "PermissionError" keep
@@ -1420,14 +1469,7 @@ function alertFor(o) {
     }
     if (o.statusError)
         return { kind: "error", retry: false, text: "Status could not be read: " + errorTail(o.statusError) }
-    // Released and unreadable are history: the Heat body's Fan watch fact
-    // shows them; the record stays in /run until a reboot.
-    var fs = o.st && o.st.fan_stall
-    if (!fs || (fs.state !== "checking" && fs.state !== "stalled")) return null
-    var stall = fanStallText(o.st)
-    if (!stall) return null
-    var text = stall.replace(/[;:] (.)/, function(_, c) { return ". " + c.toUpperCase() })
-    return { kind: "stall", retry: false, text: text + (/[.!?]$/.test(text) ? "" : ".") }
+    return null
 }
 
 function modeForKey(text) {
@@ -1606,6 +1648,27 @@ function holderSub(h, log, now, gpuW, fullWh, onBattery) {
     if (onBattery && num(gpuW) !== null && gpuW > 0 && num(fullWh) !== null && fullWh > 0)
         s += " About " + Math.round(gpuW / fullWh * 100) + " % of the battery per hour."
     return s
+}
+
+// What a plain status (no --deep) lacks of the dGPU: who has it open, the
+// Flatpak overrides, Dynamic Boost and the card's reading.
+var DEEP_GPU_KEYS = ["holders", "holders_complete", "egl_overrides", "powerd", "gpu", "power_w"]
+
+// The status with the deep-only dGPU facts of `deep` (the last --deep
+// status's dgpu) when it was read without --deep; the status itself
+// otherwise. The rest (state, displays, caps, sleep times) stays its own.
+function withDeepGpu(st, deep) {
+    st = st || {}
+    var g = st.dgpu
+    if (!g || g.deep === true || !deep || deep.deep !== true) return st
+    var out = {}, gpu = {}
+    for (var k in st) out[k] = st[k]
+    for (var j in g) gpu[j] = g[j]
+    DEEP_GPU_KEYS.forEach(function(key) {
+        if (key in deep) gpu[key] = deep[key]
+    })
+    out.dgpu = gpu
+    return out
 }
 
 // Holders open on the GPU that do not keep it awake.

@@ -16,6 +16,9 @@ POLKIT=/usr/share/polkit-1/actions
 UNIT=/etc/systemd/system/ecomode-charge.service
 SLEEP_HOOK=/usr/lib/systemd/system-sleep/ecomode-charge
 FANWATCH=/etc/systemd/system/ecomode-fanwatch.service
+CHARGE_HISTORY=/var/lib/ecomode/charge-history
+# ecomode-max's watts sampler: a transient unit that lives for the session.
+WATTS_UNIT=ecomode-watts.service
 
 say()  { printf '  %s\n' "$*"; }
 warn() { printf '  ! %s\n' "$*"; }
@@ -35,8 +38,41 @@ pkg_hint() {   # $1: arch fedora suse debian names, separated by |
     esac
 }
 
+# The apps "Keep on Intel GPU" left on Mesa, one per line: the user's
+# Flatpak overrides that still hold the widget's own value (backend/ecomode
+# reads them as the popup does).
+widget_overrides() {
+    python3 -I - "$SRC/backend/ecomode" <<'PY'
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("ecomode", sys.argv[1])
+spec = importlib.util.spec_from_loader("ecomode", loader)
+eco = importlib.util.module_from_spec(spec)
+loader.exec_module(eco)
+for app in eco.widget_egl_overrides():
+    print(app)
+PY
+}
+
 uninstall() {
     echo "Removing Power Modes..."
+    # Per-user Flatpak settings: undone as the user (sudo would reach
+    # root's), that one variable only.
+    if has flatpak; then
+        if [[ $EUID -eq 0 ]]; then
+            warn "run as your user to undo \"Keep on Intel GPU\" in Flatpak apps"
+        else
+            local apps app
+            apps=$(widget_overrides 2>/dev/null) || apps=
+            while IFS= read -r app; do
+                [[ -n $app ]] || continue
+                if flatpak override --user --unset-env=__EGL_VENDOR_LIBRARY_FILENAMES "$app"; then
+                    say "flatpak   $app no longer kept on the Intel GPU"
+                else
+                    warn "flatpak   could not undo the override of $app"
+                fi
+            done <<<"$apps"
+        fi
+    fi
     if [[ -x $BIN/ecomode ]]; then
         # Charging, power limits and Max back to how they were first.
         sudo "$BIN/ecomode" charge off >/dev/null 2>&1 || true
@@ -125,9 +161,24 @@ sudo install -Dm644 "$SRC/systemd/ecomode-charge.service" "$UNIT"
 sudo install -Dm755 "$SRC/systemd/ecomode-charge.sleep" "$SLEEP_HOOK"
 sudo install -Dm644 "$SRC/systemd/ecomode-fanwatch.service" "$FANWATCH"
 sudo systemctl daemon-reload
+# An older version drops the history lines it cannot read (this one writes
+# a 7th field) the first time its service runs: a copy to go back to.
+if [[ -f $CHARGE_HISTORY ]]; then
+    sudo cp -p "$CHARGE_HISTORY" "$CHARGE_HISTORY.bak"
+    say "history   copied to $CHARGE_HISTORY.bak"
+fi
 # A running service keeps the old code until it is restarted.
 if systemctl is-active --quiet ecomode-charge.service; then
     sudo systemctl restart ecomode-charge.service
+fi
+# So does the watts sampler, for the whole session: "watts on" leaves a
+# running one alone.
+if systemctl is-active --quiet "$WATTS_UNIT"; then
+    if sudo systemctl restart "$WATTS_UNIT"; then
+        say "sampler   $WATTS_UNIT restarted with the new helper"
+    else
+        warn "could not restart $WATTS_UNIT: switch Show watts off and on"
+    fi
 fi
 say "service   $UNIT (off until Battery care is switched on)"
 say "sleep     $SLEEP_HOOK (holds charging while suspended)"

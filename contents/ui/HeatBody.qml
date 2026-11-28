@@ -28,8 +28,11 @@ ColumnLayout {
     // pwm1_enable is read only with --deep (the popup open): a plain status,
     // read while it was closed, says nothing about it, so the hold line keeps
     // what the last live read said (no line coming or going) until the next.
+    // fans.live tells a read that failed (the line goes) from none; a helper
+    // without it read them when it gave pwm_enable.
     readonly property bool fansLive: fans.available !== true
-                                     || (fans.pwm_enable !== null && fans.pwm_enable !== undefined)
+        || (typeof fans.live === "boolean" ? fans.live
+                                            : fans.pwm_enable !== null && fans.pwm_enable !== undefined)
     readonly property string liveHold: fansLive ? Modes.fanHoldText(st, now) : ""
     property string hold: ""
     onLiveHoldChanged: if (fansLive) hold = liveHold

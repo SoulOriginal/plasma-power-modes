@@ -370,7 +370,8 @@ On an HP OMEN 16-wf0, for Battery care:
 kernel/hp-wmi-charge/install.sh
 ```
 
-To remove everything and put every setting back:
+To remove everything and put every setting back (run it as your user: it
+also undoes "Keep on Intel GPU" in your Flatpak apps):
 
 ```sh
 ./install.sh --uninstall
@@ -378,7 +379,11 @@ kernel/hp-wmi-charge/uninstall.sh     # if installed
 ```
 
 To update, pull and run the installer again; it restarts the charge service
-when it is running. Then restart Plasma so the panel loads the new widget:
+and the watts sampler when they are running. It first copies the charge
+history to `/var/lib/ecomode/charge-history.bak`, for going back to an older
+version, which drops the lines it cannot read (after such a step back,
+restore the copy before you install a newer version: the installer overwrites
+it). Then restart Plasma so the panel loads the new widget:
 
 ```sh
 git pull
@@ -400,6 +405,7 @@ pkexec ecomode charge on --stop 80   # 50..95
 pkexec ecomode charge on --log on    # with the Battery care log (journal, chart)
 pkexec ecomode charge off
 ecomode charge-history --hours 168   # what the chart shows: 24 or 168 hours
+                                     # (--gpu-log: with gpu-log's 24 h, in one call)
 ecomode gpu-log --hours 24           # when the GPU woke and who held it (1..48, no root)
 ecomode gpu-fix set APP_ID           # keep a Flatpak app on the Intel GPU (or undo)
 ecomode set-profile balanced         # move the KDE slider (no root)

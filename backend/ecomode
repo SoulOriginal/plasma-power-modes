@@ -603,11 +603,11 @@ def fan_info(live=True):
     """The fans: what this machine allows (file existence and the board, no
     EC traffic) and, with `live`, what they do now: rpm and pwm1_enable are
     an EC read each (about 25 ms apiece), so the plain status, run while the
-    popup is closed, leaves them out ([] and None)."""
+    popup is closed, leaves them out ([] and None, and says so: live)."""
     d = find_hp_hwmon()
     if d is None:
-        return {"available": False, "rpm": [], "pwm_enable": None, "auto_writable": False,
-                "full_speed_ok": False, "full_speed_blocked": None}
+        return {"available": False, "live": live, "rpm": [], "pwm_enable": None,
+                "auto_writable": False, "full_speed_ok": False, "full_speed_blocked": None}
     rpm = []
     for path in sorted(globmod.glob(f"{d}/fan*_input")) if live else ():
         try:
@@ -617,6 +617,8 @@ def fan_info(live=True):
     available = os.path.exists(f"{d}/pwm1_enable")
     board = read_path(BOARD_NAME)
     return {"available": available, "rpm": rpm,
+            # Read now: a None pwm_enable with live is a read that failed.
+            "live": live,
             "pwm_enable": read_path(f"{d}/pwm1_enable") if live else None,
             # Whether pwm1_enable=2 may be written to put the fans back to
             # the firmware's curve (see VICTUS_S_BOARDS).
@@ -1750,28 +1752,35 @@ def flatpak_overrides_dir():
     return os.path.join(data, "flatpak", "overrides")
 
 
-def egl_override_set(app_id):
-    """Whether the user's Flatpak override for the app sets EGL_ENV (and does
-    not unset it again). The id is checked first: it becomes a file name.
-    Only a regular file is read (a FIFO there would hang the status)."""
+def egl_override_value(app_id):
+    """What the user's Flatpak override for the app sets EGL_ENV to, or None
+    (not set, unset again, or no override to read). The id is checked first:
+    it becomes a file name. Only a regular file is read (a FIFO there would
+    hang the status)."""
     import configparser
     if not valid_app_id(app_id):
-        return False
+        return None
     try:
         fd = os.open(os.path.join(flatpak_overrides_dir(), app_id), os.O_RDONLY | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as fh:
             if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                return False
+                return None
             data = fh.read(FLATPAK_INFO_MAX)
         cp = configparser.ConfigParser(interpolation=None, strict=False)
         cp.optionxform = str              # variable names are case-sensitive
         cp.read_string(data.decode("utf-8", "replace"))
         if not cp.has_option("Environment", EGL_ENV):
-            return False
+            return None
         unset = cp.get("Context", "unset-environment", fallback="").split(";")
-        return EGL_ENV not in unset
+        return None if EGL_ENV in unset else cp.get("Environment", EGL_ENV)
     except (OSError, configparser.Error, ValueError):
-        return False
+        return None
+
+
+def egl_override_set(app_id):
+    """Whether the user's Flatpak override for the app sets EGL_ENV (and does
+    not unset it again)."""
+    return egl_override_value(app_id) is not None
 
 
 def egl_overrides():
@@ -1784,6 +1793,17 @@ def egl_overrides():
         return []
     ids = sorted(n for n in names if valid_app_id(n))[:EGL_OVERRIDES_MAX]
     return [a for a in ids if egl_override_set(a)]
+
+
+def widget_egl_overrides():
+    """The apps whose override holds this widget's own value (what "Keep on
+    Intel GPU" writes), sorted: what `install.sh --uninstall` takes back.
+    Every valid id is looked at; another value is the user's own."""
+    try:
+        names = os.listdir(flatpak_overrides_dir())
+    except OSError:
+        return []
+    return sorted(n for n in names if valid_app_id(n) and egl_override_value(n) == MESA_EGL_VENDOR)
 
 
 def enrich_holder(h, procs):
@@ -2269,17 +2289,23 @@ def cmd_set_profile(args):
 
 
 def cmd_charge_history(args):
-    """The history for the popup's chart: no root needed, the file is 0644."""
+    """The history for the popup's chart: no root needed, the file is 0644.
+    With --gpu-log, gpu-log's answer for the last 24 h comes with it: the
+    popup reads both once a minute, and starting Python is most of the cost
+    of either, so one process does both."""
     now = time.time()
     conf = load_charge_conf()
     rows = history_read(now - args.hours * 3600)
-    emit({"now": int(now), "hours": args.hours, "stop": conf["stop"],
-          "resume": conf["stop"] - CHARGE_HYSTERESIS, "log": conf["log"],
-          "enabled": conf["enabled"], "points": rows,
-          "health": health_read(now - CHARGE_HEALTH_DAYS * 86400),
-          # Sleep figures use the whole week, not the chart's window.
-          "sleeps": [r for r in history_read(now - CHARGE_HISTORY_DAYS * 86400)
-                     if r[5] in ("sleep", "wake", "start")]}, args)
+    out = {"now": int(now), "hours": args.hours, "stop": conf["stop"],
+           "resume": conf["stop"] - CHARGE_HYSTERESIS, "log": conf["log"],
+           "enabled": conf["enabled"], "points": rows,
+           "health": health_read(now - CHARGE_HEALTH_DAYS * 86400),
+           # Sleep figures use the whole week, not the chart's window.
+           "sleeps": [r for r in history_read(now - CHARGE_HISTORY_DAYS * 86400)
+                      if r[5] in ("sleep", "wake", "start")]}
+    if getattr(args, "gpu_log", False):
+        out["gpu_log"] = gpu_log_answer(now, 24)
+    emit(out, args)
     return 0
 
 
@@ -2293,19 +2319,28 @@ def hours_1_48(text):
     return n
 
 
+def gpu_log_recording(now):
+    """Whether a sampler that keeps the wake log runs: its record is fresh
+    and has temp_c. A sampler started before the wake log existed writes
+    neither, and goes on running (and logging nothing) until restarted."""
+    watts = read_json(WATTS_FILE)
+    if not isinstance(watts, dict) or "temp_c" not in watts:
+        return False
+    at, interval = watts.get("at"), watts.get("interval")
+    return bool(isinstance(at, (int, float)) and isinstance(interval, (int, float))
+                and not isinstance(at, bool) and not isinstance(interval, bool)
+                and now - at <= 3 * interval)
+
+
+def gpu_log_answer(now, hours):
+    return {"now": int(now), "boot": int(now - time.clock_gettime(time.CLOCK_BOOTTIME)),
+            "recording": gpu_log_recording(now),
+            "events": gpu_log_read(now - hours * 3600)}
+
+
 def cmd_gpu_log(args):
     """When the dGPU woke and who held it. No root: the log is 0644."""
-    now = time.time()
-    watts = read_json(WATTS_FILE)
-    at = interval = None
-    if isinstance(watts, dict):
-        at, interval = watts.get("at"), watts.get("interval")
-    recording = (isinstance(at, (int, float)) and isinstance(interval, (int, float))
-                 and not isinstance(at, bool) and not isinstance(interval, bool)
-                 and now - at <= 3 * interval)
-    emit({"now": int(now), "boot": int(now - time.clock_gettime(time.CLOCK_BOOTTIME)),
-          "recording": bool(recording),
-          "events": gpu_log_read(now - args.hours * 3600)}, args)
+    emit(gpu_log_answer(time.time(), args.hours), args)
     return 0
 
 
@@ -3211,6 +3246,8 @@ def main():
 
     p_hi = sub.add_parser("charge-history", help="battery care history for the chart")
     p_hi.add_argument("--hours", type=int, choices=[24, 168], default=24)
+    p_hi.add_argument("--gpu-log", action="store_true", dest="gpu_log",
+                      help="with the last 24 h of gpu-log, in one call")
     p_hi.set_defaults(func=cmd_charge_history)
 
     p_gl = sub.add_parser("gpu-log", help="when the dGPU woke and who held it (no root)")

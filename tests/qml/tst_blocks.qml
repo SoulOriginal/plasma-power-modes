@@ -408,18 +408,39 @@ Item {
             const xhr = new XMLHttpRequest()
             xhr.open("GET", Qt.resolvedUrl("../../contents/config/main.xml"), false)
             xhr.send()
-            const keys = []
-            const re = /<entry name="([A-Za-z]+)"/g
+            // Every key with its type and default, as Plasma reads them.
+            const entries = {}
+            const re = /<entry name="([A-Za-z]+)" type="([A-Za-z]+)">[\s\S]*?<default>([^<]*)<\/default>/g
             let m
-            while ((m = re.exec(xhr.responseText)) !== null) keys.push(m[1])
+            while ((m = re.exec(xhr.responseText)) !== null) entries[m[1]] = { type: m[2], def: m[3] }
+            const keys = Object.keys(entries)
             verify(keys.indexOf("openSections") >= 0 && keys.indexOf("chargeRange") >= 0, keys)
+            function typed(type, text) {
+                if (type === "Int") return parseInt(text, 10)
+                if (type === "Bool") return text === "true"
+                return text
+            }
+            // A value other than the default for each key, of its type: the
+            // test sees it arrive rather than the page's own initial value.
+            const other = {
+                level: "deep", maxPct: 55, pollSeconds: 7, fansMode: "boost", fansMax: true,
+                middleClick: "eco", lastMode: "eco", showWatts: true, wattsSeconds: 5, wattsGpu: false,
+                followProfile: true, syncProfile: true, cpuEco: "freq", gpuBoost: false,
+                openSections: "heat,battery", chargeRange: 168 }
+            const props = {}
+            for (const k of keys) {
+                const e = entries[k]
+                verify(k in other, "a test value for " + k)
+                compare(typeof other[k], typeof typed(e.type, e.def), k + " is a " + e.type)
+                verify(other[k] !== typed(e.type, e.def), k + ": not its default")
+                props["cfg_" + k] = other[k]
+                props["cfg_" + k + "Default"] = typed(e.type, e.def)
+            }
             const page = Qt.createComponent("../../contents/ui/ConfigGeneral.qml")
             compare(page.status, Component.Ready, page.errorString())
-            const props = {}
-            for (const k of keys) { props["cfg_" + k] = undefined; props["cfg_" + k + "Default"] = undefined }
-            const o = page.createObject(harness)
+            const o = page.createObject(harness, props)
             verify(o)
-            for (const k in props) verify(k in o, "ConfigGeneral has " + k)
+            for (const k in props) compare(o[k], props[k], "ConfigGeneral takes " + k)
             // The watts setting carries the one name it has everywhere.
             compare(findChild(o, "showWattsBox").text, "Show watts")
             o.destroy()

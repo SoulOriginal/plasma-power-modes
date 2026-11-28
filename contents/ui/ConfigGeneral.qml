@@ -225,7 +225,7 @@ Kirigami.FormLayout {
         opacity: 0.7
         font: Kirigami.Theme.smallFont
         text: "Starts NVIDIA's power daemon for as long as Max runs, unless " +
-              "it runs already. On the tested RTX 4060 Laptop the GPU's limit " +
+              "it runs already. On the laptop it was tested on, the GPU's limit " +
               "went from 80 W to about 130 W in the performance profile."
     }
 

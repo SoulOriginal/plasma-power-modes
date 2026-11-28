@@ -7,8 +7,8 @@ import "modes.js" as Modes
 // The GPU's facts, as rows. Awake: name, draw, clocks and temperature (amber
 // from 85 °C), P-state, VRAM, what slows it, Dynamic Boost (outside Max), the
 // share of the time since boot it slept, the Eco clock cap and the displays.
-// Asleep: name, state, the sleep share, the cap and the displays. No reading
-// is invented.
+// Asleep: name, state, Dynamic Boost (outside Max), the sleep share, the cap
+// and the displays. No reading is invented.
 ColumnLayout {
     id: facts
     property var status: ({})
@@ -76,7 +76,7 @@ ColumnLayout {
         valueItem.objectName: "slowedFact"
     }
     FactRow {
-        visible: facts.awake && facts.st.mode !== "max" && typeof facts.dgpu.powerd === "boolean"
+        visible: facts.st.mode !== "max" && typeof facts.dgpu.powerd === "boolean"
         label: "Dynamic Boost"
         value: facts.dgpu.powerd ? "on (nvidia-powerd)" : "off"
         valueItem.objectName: "boostFact"
@@ -96,7 +96,7 @@ ColumnLayout {
     FactRow {
         label: "Displays"
         value: (facts.dgpu.displays || []).length
-               ? facts.dgpu.displays.join(", ") + ", keeps it awake" : "None on the RTX"
+               ? facts.dgpu.displays.join(", ") + ", keeps it awake" : "None on the NVIDIA GPU"
         valueItem.objectName: "displaysFact"
     }
 }

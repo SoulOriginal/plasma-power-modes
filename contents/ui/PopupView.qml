@@ -119,10 +119,23 @@ FocusScope {
     readonly property bool deepFresh: deepAt < 0 || deepAt >= openedAt
     readonly property var samplerGpu: !deepFresh && liveRec && liveRec.gpu
                                       && typeof liveRec.gpu.state === "string" ? liveRec.gpu : null
-    readonly property bool gpuLayoutKnown: !gpuPresent || deepFresh || samplerGpu !== null
-                                           || statusError !== "" || coverTimedOut
+    readonly property bool gpuLayoutKnown: !gpuPresent || deepFresh || statusError !== "" || coverTimedOut
+                                           || (samplerGpu !== null && (!gpuBodyOpen || gpuBodyKnown))
     readonly property bool gpuAwake: gpuPresent && (samplerGpu ? samplerGpu.state === "active"
                                                                 : dgpu.runtime_status === "active")
+    // The GPU bodies' deep-only facts (who has the card open, the "Kept on
+    // the Intel GPU" overrides, Dynamic Boost, the card's own reading) come
+    // with --deep alone. Over a plain status, read while the popup was
+    // closed, the bodies show the last --deep status's (deepGpu, kept across
+    // openings), so this opening's moves no row in them. Those fit only if
+    // they were read with the card asleep or awake as it is now; until then
+    // an open GPU body waits under the cover too.
+    property var deepGpu: null
+    onStChanged: if (st.dgpu && st.dgpu.deep === true) deepGpu = st.dgpu
+    readonly property var bodyStatus: Modes.withDeepGpu(st, deepGpu)
+    readonly property bool gpuBodyOpen: gpuPresent && isOpen(gpuHeld ? "gpuHolder" : "gpu")
+    readonly property bool gpuBodyKnown: deepFresh
+        || (deepGpu !== null && (deepGpu.runtime_status === "active") === gpuAwake)
     readonly property var gpuKeepers: Modes.keepers(dgpu.holders)
     readonly property var liveGpu: liveRec && liveRec.gpu && liveRec.gpu.state === "active"
         ? liveRec.gpu : null
@@ -158,7 +171,10 @@ FocusScope {
         settingsOpen = false
         pendingStop = 0                 // a pick never outlives the popup
     }
-    Component.onCompleted: if (expanded) openedAt = Date.now()
+    Component.onCompleted: {
+        if (expanded) openedAt = Date.now()
+        if (st.dgpu && st.dgpu.deep === true) deepGpu = st.dgpu
+    }
     // The --deep status may never come (a hung helper): the cover goes anyway.
     Timer {
         interval: view.coverWaitMs
@@ -191,7 +207,7 @@ FocusScope {
                 objectName: "header"
                 Layout.fillWidth: true
                 Layout.leftMargin: view.padX
-                Layout.rightMargin: view.padX + accordion.gutter - Kirigami.Units.smallSpacing
+                Layout.rightMargin: view.padX - Kirigami.Units.smallSpacing
                 Layout.topMargin: Kirigami.Units.smallSpacing
                 mode: view.mode
                 level: Modes.levelLabel(view.st.level || view.level, view.st.cpu_eco).split(":")[0]
@@ -207,7 +223,7 @@ FocusScope {
                 objectName: "hero"
                 Layout.fillWidth: true
                 Layout.leftMargin: view.padX
-                Layout.rightMargin: view.padX + accordion.gutter
+                Layout.rightMargin: view.padX
                 Layout.topMargin: Kirigami.Units.smallSpacing
                 Layout.bottomMargin: Kirigami.Units.largeSpacing * 1.5
                 status: view.st
@@ -297,7 +313,7 @@ FocusScope {
                         onToggleRequested: view.sectionToggled(sectionId)
                         body: Component {
                             GpuHolderBody {
-                                status: view.st
+                                status: view.bodyStatus
                                 liveGpu: view.liveGpu
                                 log: view.gpuLog
                                 now: view.nowSec
@@ -363,7 +379,7 @@ FocusScope {
                         title: "Heat and fans"
                         value: typeof view.st.pkg_temp_c === "number" ? view.st.pkg_temp_c + " °C" : ""
                         sub: Modes.heatSub(view.st)
-                        subLines: Modes.fanDriverWarning(view.st) !== "" ? 2 : 1
+                        subLines: Modes.heatSubLines(view.st)
                         open: view.isOpen(sectionId)
                         onToggleRequested: view.sectionToggled(sectionId)
                         header: Component {
@@ -416,7 +432,7 @@ FocusScope {
                         onToggleRequested: view.sectionToggled(sectionId)
                         body: Component {
                             GpuAsleepBody {
-                                status: view.st
+                                status: view.bodyStatus
                                 liveGpu: view.liveGpu
                                 log: view.gpuLog
                                 now: view.nowSec
@@ -571,7 +587,7 @@ FocusScope {
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
                     anchors.leftMargin: view.padX
-                    anchors.rightMargin: view.padX + accordion.gutter
+                    anchors.rightMargin: view.padX
                     anchors.bottomMargin: Kirigami.Units.largeSpacing
                     alert: view.alert
                     onRetryRequested: view.retryRequested()

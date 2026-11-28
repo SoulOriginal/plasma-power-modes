@@ -14,11 +14,13 @@ Covers the failure modes that actually matter on this hardware:
 """
 
 import argparse
+import atexit
 import importlib.machinery
 import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import stat
 import subprocess
@@ -49,6 +51,15 @@ eco.ppd_profile_ctl = lambda: None
 
 PASS = FAIL = 0
 ROOT = None
+# Every temp tree this run makes; all of them go when it ends.
+TEMP_DIRS = []
+atexit.register(lambda: [shutil.rmtree(d, ignore_errors=True) for d in TEMP_DIRS])
+
+
+def temp_dir(prefix="ecomode-test-"):
+    d = pathlib.Path(tempfile.mkdtemp(prefix=prefix))
+    TEMP_DIRS.append(d)
+    return d
 
 
 def check(label, cond, detail=""):
@@ -64,7 +75,7 @@ def check(label, cond, detail=""):
 def fake_sysfs(initial):
     """Rebind every knob path into a temp tree seeded with `initial`."""
     global ROOT
-    ROOT = pathlib.Path(tempfile.mkdtemp(prefix="ecomode-test-"))
+    ROOT = temp_dir()
 
     eco.STATE_DIR = str(ROOT / "run")
     eco.STATE_FILE = str(ROOT / "run" / "state.json")
@@ -1098,7 +1109,7 @@ eco.DGPU = real_dgpu
 cleanup()
 
 # find_dgpu: by vendor and class, not by address.
-tmp = pathlib.Path(tempfile.mkdtemp())
+tmp = temp_dir()
 for addr, vendor, klass in (("0000:00:02.0", "0x8086", "0x030000"),
                             ("0000:02:00.0", "0x10de", "0x040300"),   # its audio
                             ("0000:64:00.0", "0x10de", "0x030200")):
@@ -1610,6 +1621,15 @@ check("charge-history: the capacity record comes with it", isinstance(res["healt
       and all(len(r) == 3 for r in res["health"]), res["health"])
 check("charge-history: sleeps over the whole week, whatever the chart window",
       all(r[5] in ("sleep", "wake", "start") for r in res["sleeps"]), res["sleeps"])
+check("charge-history: no GPU log unless asked", "gpu_log" not in res, res)
+# The popup's one read a minute: the history and the GPU wake log together.
+res = capture(eco.cmd_charge_history, argparse.Namespace(json=True, hours=168, gpu_log=True))
+gl = capture(eco.cmd_gpu_log, argparse.Namespace(json=True, hours=24))
+check("charge-history --gpu-log: the history and gpu-log's answer for 24 h",
+      res["hours"] == 168 and isinstance(res["points"], list)
+      and set(res["gpu_log"]) == {"now", "boot", "recording", "events"}
+      and res["gpu_log"]["events"] == gl["events"] and res["gpu_log"]["recording"] == gl["recording"],
+      res.get("gpu_log"))
 
 real_which = eco.shutil.which
 eco.shutil.which = lambda name: "/usr/bin/" + name
@@ -1963,6 +1983,23 @@ for env_path in ("", "/usr/bin::/bin", "bin:/usr/bin", None):
           entries)
 eco.shutil = real_shutil
 
+# Whether the fans were read: the popup tells "not read" (a plain status)
+# from "read, and pwm1_enable failed" (a --deep one) by it.
+fake_sysfs(BASE)
+fake_max_env(board="8BAB")
+check("fan_info says it read the fans", eco.fan_info(live=True)["live"] is True, eco.fan_info())
+check("fan_info without live says it did not", eco.fan_info(live=False)["live"] is False)
+st = capture(eco.cmd_status, args())
+check("plain status: fans not read", st["fans"]["live"] is False and st["fans"]["pwm_enable"] is None, st["fans"])
+st = capture(eco.cmd_status, args(deep=True))
+check("--deep status: fans read", st["fans"]["live"] is True, st["fans"])
+cleanup()
+fake_sysfs(BASE)
+fake_max_env(board="8BAB", hwmon=False)
+check("no hp hwmon: live follows the ask too", eco.fan_info(live=True)["live"] is True
+      and eco.fan_info(live=False)["live"] is False and eco.fan_info()["available"] is False)
+cleanup()
+
 # auto_writable with an unreadable board: counted as Victus-S, as elsewhere.
 fake_sysfs(BASE)
 fake_max_env(board="8A17")
@@ -2107,12 +2144,20 @@ check("gpu-log: the 4 keys, nothing recorded", set(res) == {"now", "boot", "reco
 now = int(time.time())
 eco.gpu_log_append({"t": now - 100, "awake": True, "holders": []}, now)
 eco.gpu_log_append({"t": now - 30 * 3600, "awake": False}, now)
-(ROOT / "run" / "watts").write_text(json.dumps({"at": now - 2, "interval": 3}))
+(ROOT / "run" / "watts").write_text(json.dumps({"at": now - 2, "interval": 3, "temp_c": 61}))
 res = capture(eco.cmd_gpu_log, argparse.Namespace(json=True, hours=24))
 check("gpu-log: a fresh watts file means recording, window applied",
       res["recording"] is True and [e["t"] for e in res["events"]] == [now - 100]
       and 0 < res["boot"] < res["now"], res)
-(ROOT / "run" / "watts").write_text(json.dumps({"at": now - 10, "interval": 3}))
+(ROOT / "run" / "watts").write_text(json.dumps({"at": now - 2, "interval": 3, "temp_c": None}))
+res = capture(eco.cmd_gpu_log, argparse.Namespace(json=True, hours=24))
+check("gpu-log: no temperature sensor is still this sampler", res["recording"] is True, res)
+# A sampler started before the wake log (it writes no temp_c either) keeps
+# running until it is restarted: it records nothing.
+(ROOT / "run" / "watts").write_text(json.dumps({"at": now - 2, "interval": 3, "cpu_w": 9.0}))
+res = capture(eco.cmd_gpu_log, argparse.Namespace(json=True, hours=24))
+check("gpu-log: an older sampler's record is not recording", res["recording"] is False, res)
+(ROOT / "run" / "watts").write_text(json.dumps({"at": now - 10, "interval": 3, "temp_c": 61}))
 res = capture(eco.cmd_gpu_log, argparse.Namespace(json=True, hours=24))
 check("gpu-log: a stale watts file is not recording", res["recording"] is False, res)
 (ROOT / "run" / "watts").write_text("garbage")
@@ -2125,6 +2170,10 @@ for bad in ("0", "49", "x"):
 r = subprocess.run([sys.executable, str(HELPER), "--json", "gpu-log", "--hours", "48"],
                    capture_output=True, text=True)
 check("gpu-log --hours 48 is fine", r.returncode == 0 and "events" in json.loads(r.stdout), r)
+r = subprocess.run([sys.executable, str(HELPER), "--json", "charge-history", "--hours", "24", "--gpu-log"],
+                   capture_output=True, text=True)
+check("charge-history --gpu-log on the command line",
+      r.returncode == 0 and "events" in json.loads(r.stdout)["gpu_log"], r)
 
 # the app id check
 A = eco.valid_app_id
@@ -2472,10 +2521,46 @@ check("status --deep lists them under dgpu.egl_overrides",
       st["dgpu"]["egl_overrides"] == ["org.mozilla.firefox", "org.telegram.desktop"], st["dgpu"])
 st = capture(eco.cmd_status, args())
 check("plain status: no scan", "egl_overrides" not in st["dgpu"], st["dgpu"])
+# What uninstalling takes back: only the overrides holding the widget's own
+# value (another Mesa path, or the user's NVIDIA one, is theirs).
+WIDGET = "[Environment]\n__EGL_VENDOR_LIBRARY_FILENAMES=" + eco.MESA_EGL_VENDOR + "\n"
+(OVD / "org.mozilla.firefox").write_text("[Context]\nsockets=x11;\n\n" + WIDGET)
+(OVD / "org.kde.kdenlive").write_text(WIDGET + "[Context]\nunset-environment=__EGL_VENDOR_LIBRARY_FILENAMES;\n")
+(OVD / "org.widget.Twice").write_text(WIDGET)
+(OVD / "not an id").write_text(WIDGET)
+check("egl_override_value: the value the override gives",
+      eco.egl_override_value("org.telegram.desktop") == "/x"
+      and eco.egl_override_value("org.mozilla.firefox") == eco.MESA_EGL_VENDOR)
+check("egl_override_value: unset again, or none, is None",
+      eco.egl_override_value("org.kde.kdenlive") is None
+      and eco.egl_override_value("com.valvesoftware.Steam") is None
+      and eco.egl_override_value("org.fifo.app") is None
+      and eco.egl_override_value("../x.y.z") is None)
+check("widget_egl_overrides: only those holding the widget's value, sorted",
+      eco.widget_egl_overrides() == ["org.mozilla.firefox", "org.widget.Twice"], eco.widget_egl_overrides())
 eco.FLATPAK_OVERRIDES = str(ROOT / "nothing-here")
-check("no overrides dir: an empty list", eco.egl_overrides() == [])
+check("no overrides dir: an empty list", eco.egl_overrides() == [] and eco.widget_egl_overrides() == [])
 eco.FLATPAK_OVERRIDES = real_ov
+
+# install.sh --uninstall asks backend/ecomode the same, as the user, with
+# its own lookup of the overrides dir; run here on the same dir.
+snippet = (HERE.parent / "install.sh").read_text().split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+env = dict(os.environ, FLATPAK_USER_DIR=str(ROOT / "fpuser"))
+r = subprocess.run([sys.executable, "-I", "-", str(HELPER)], input=snippet, env=env,
+                   capture_output=True, text=True, timeout=30)
+check("install.sh's override list: the widget's, one per line",
+      r.returncode == 0 and r.stdout.split() == ["org.mozilla.firefox", "org.widget.Twice"], r)
 cleanup()
+
+# install.sh backs up the history file the charge service keeps (the
+# backend's own path: the tests here rebind CHARGE_HISTORY).
+INSTALL = (HERE.parent / "install.sh").read_text()
+src = HELPER.read_text()
+history = (re.search(r'^CHARGE_DIR = "([^"]+)"', src, re.M).group(1) + "/"
+           + re.search(r'^CHARGE_HISTORY = os.path.join\(CHARGE_DIR, "([^"]+)"\)', src, re.M).group(1))
+check("install.sh backs up the charge history the service writes",
+      f"CHARGE_HISTORY={history}\n" in INSTALL
+      and 'sudo cp -p "$CHARGE_HISTORY" "$CHARGE_HISTORY.bak"' in INSTALL, history)
 
 # ---------------------------------------------------------------------------
 print(f"\n\033[1m{PASS} passed, {FAIL} failed\033[0m")

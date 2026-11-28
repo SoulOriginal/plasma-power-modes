@@ -91,7 +91,7 @@ Item {
             actionError: "", statusError: "", gpuBoostError: "", lastTest: null,
             openSections: [], showWatts: true, followProfile: false, syncProfile: false,
             canFollow: true, kdeProfile: f.status.ppd_profile || "", chargeHours: 24, pendingStop: 0,
-            deepAt: -1, actionFrom: "", actionPartial: false,
+            deepAt: -1, deepGpu: null, actionFrom: "", actionPartial: false,
             status: f.status, watts: f.watts, wattsRing: f.wattsRing,
             chargeHistory: f.chargeHistory, gpuLog: f.gpuLog, level: f.status.level || "gentle"
         }
@@ -123,6 +123,28 @@ Item {
         log.events[log.events.length - 1] = { t: log.events[log.events.length - 1].t, awake: false }
         return { status: st, watts: w, gpuLog: log }
     }
+
+    // The status as a plain `status` call (no --deep, run while the popup is
+    // closed) gives it: none of the deep-only GPU facts, no fan reads.
+    function plain(st) {
+        const p = JSON.parse(JSON.stringify(st))
+        if (p.dgpu) {
+            p.dgpu.deep = false
+            p.dgpu.holders = []
+            p.dgpu.gpu = null
+            p.dgpu.power_w = null
+            p.dgpu.powerd = null
+            delete p.dgpu.holders_complete
+            delete p.dgpu.egl_overrides
+        }
+        if (p.fans) { p.fans.rpm = []; p.fans.pwm_enable = null; p.fans.live = false }
+        return p
+    }
+    // Xwayland as the helper lists it while the card sleeps.
+    readonly property var xwayland: ({ pid: 2210, name: "Xwayland", count: 1, awake: false, follower: false,
+                                       note: "the desktop: holds the card but lets it sleep", app: null,
+                                       has_context: null, egl_nvidia: null, mesa_egl: null,
+                                       egl_override: null, started: null })
 
     function el(name, parent) { return tc.findChild(parent || view, name) }
     // Every item called `name` under `parent`, in tree order.
@@ -202,6 +224,25 @@ Item {
                              middleSpy, configureSpy, levelSpy, fansSpy, wifiSpy, selfTestSpy, logSpy, limitSpy, fixSpy,
                              rangeSpy])
                 s.clear()
+        }
+
+        // The same margin on both sides, scrolled or pinned: the scroll bar
+        // floats over the right margin instead of keeping a strip free.
+        function test_margins_match_on_both_sides() {
+            harness.show("eco-ac", { openSections: ["battery"] })
+            verify(harness.maxY() > 0, "the content scrolls, the bar is there")
+            const right = function(name) {
+                const it = harness.el(name)
+                return view.width - (it.mapToItem(view, 0, 0).x + it.width)
+            }
+            const left = harness.el("hero").mapToItem(view, 0, 0).x
+            compare(right("hero"), left, "hero")
+            compare(right("modeOptions"), left, "mode options, in the scrolled part")
+            // Sections run edge to edge and pad their content by the same.
+            const sec = harness.el("section-battery")
+            compare(right("section-battery"), 0, "a section reaches the right edge")
+            compare(sec.mapToItem(view, 0, 0).x, 0)
+            compare(sec.padX, left, "and pads like the rest")
         }
 
         // ── The fixtures from the brief ──────────────────────────────────────
@@ -297,6 +338,7 @@ Item {
             compare(harness.el("sharesNote", sec).text, "No fresh reading")
             compare(harness.el("limitsEmpty", sec).text, "No fresh reading")
             compare(harness.el("heroChart").series[0].points.length, 0)
+            compare(harness.el("legendGpu").text, "No fresh reading")
             // Fresh again: the window is back.
             harness.show("eco-ac", { openSections: ["limits"] })
             verify(harness.els(sec, "limitShare").length > 0)
@@ -517,16 +559,31 @@ Item {
             compare(head.textFormat, Text.PlainText)
             compare(rest.textFormat, Text.PlainText)
         }
-        // Released and unreadable are history, in the Heat body only.
+        // Released and unreadable are history, no alert; the watch being off
+        // until reboot is in the Heat caption, two lines high.
         function test_fan_watch_history_is_no_alert() {
             for (const state of ["released", "unreadable"]) {
                 const f = harness.fixture("fan-stall")
                 f.status.fan_stall.state = state
                 harness.show("fan-stall", { status: f.status })
                 verify(!harness.el("alertBar").visible, state)
+                const heat = harness.section("heat")
+                compare(heat.sub.indexOf("Fan watch off until reboot.") >= 0, state === "unreadable", heat.sub)
+                compare(heat.subLines, state === "unreadable" ? 2 : 1)
             }
             harness.show("fan-stall")
             verify(harness.el("alertBar").visible)
+        }
+        // A stall going on stays in sight when an action or the status fails.
+        function test_fan_stall_wins_over_errors() {
+            harness.show("fan-stall", { actionError: "Busy", lastTarget: "max" })
+            const bar = harness.el("alertBar")
+            compare(bar.kind, "stall")
+            verify(bar.text.indexOf("Fans had stopped at 78 °C") === 0, bar.text)
+            harness.show("fan-stall", { statusError: "status exited 1" })
+            compare(bar.kind, "stall")
+            harness.show("eco-ac", { actionError: "Busy", lastTarget: "max" })
+            compare(bar.kind, "error")
         }
 
         // ── The alert floats over the bottom of the scrolling area ──────────
@@ -657,8 +714,14 @@ Item {
             compare(harness.el("maxEnds", opts).text,
                     "Ends on logout, reboot, or if you switch the power profile.")
             verify(!harness.el("keepAliveError", opts).visible)
+            // A reveal left running by an earlier test can still move the list
+            // between press and release: stop it and start from the top.
+            harness.scrollTo(0)
+            harness.settle()
+            const sent = fansSpy.count
             mouseClick(harness.el("segment-early", fans))
-            compare(fansSpy.signalArguments[0][0], "early")
+            tryVerify(function() { return fansSpy.count > sent }, 2000, "the click reached the segment")
+            compare(fansSpy.signalArguments[sent][0], "early")
             // Why Max runs without Dynamic Boost: in the hint, in the error colour.
             view.gpuBoostError = "nvidia-powerd failed to start"
             compare(boost.hint, "nvidia-powerd failed to start")
@@ -1259,8 +1322,9 @@ Item {
             compare(harness.els(sec, "limitRow").length, 4, "the knobs do not need the sampler")
             harness.show("amd-freq", { openSections: ["limits"] })
             sec = harness.section("limits")
-            compare(sec.value, "Ceiling 40 %")
+            compare(sec.value, "Ceiling 2154 MHz")
             compare(harness.els(sec, "limitRow").length, 2)
+            compare(harness.shownText(harness.els(sec, "limitRow")[0]).join("|"), "Clock ceiling|2154 MHz|5386 MHz")
             compare(harness.el("meter", sec).ticks.length, 0)
             harness.show("max", { openSections: ["limits"] })
             sec = harness.section("limits")
@@ -1346,6 +1410,22 @@ Item {
             harness.settle()
             verify(hold.visible, "kept")
             compare(sec.height, h, "nothing moves")
+            // The same from a helper that says it did not read them.
+            const marked = JSON.parse(JSON.stringify(plain))
+            marked.fans.live = false
+            view.status = marked
+            harness.settle()
+            verify(hold.visible, "kept: not read")
+            // A --deep status that read the fans but not pwm1_enable: no stale line.
+            const failed = JSON.parse(JSON.stringify(plain))
+            failed.fans.live = true
+            failed.fans.rpm = [5900, 6300]
+            view.status = failed
+            harness.settle()
+            verify(!hold.visible, "pwm1_enable unreadable: the line goes")
+            view.status = harness.fixture("fan-stall").status
+            harness.settle()
+            verify(hold.visible, "read again")
             const auto = JSON.parse(JSON.stringify(plain))
             auto.fans.rpm = [3100, 3300]
             auto.fans.pwm_enable = "2"
@@ -1399,8 +1479,8 @@ Item {
             verify(fix && fix.visible)
             compare(harness.el("fixTitle", fix).text, "Keep firefox on the Intel GPU")
             compare(harness.el("fixText", fix).text,
-                "firefox runs as a Flatpak (org.mozilla.firefox) and has no work on the RTX. "
-                + "One Flatpak setting makes it load Mesa only, so the RTX can sleep. "
+                "firefox runs as a Flatpak (org.mozilla.firefox) and has no work on the NVIDIA GPU. "
+                + "One Flatpak setting makes it load Mesa only, so the NVIDIA GPU can sleep. "
                 + "It takes effect the next time firefox starts; undo it here.")
             compare(harness.el("fixSet", fix).text, "Keep on Intel GPU")
             compare(harness.el("fixHint", fix).text,
@@ -1545,7 +1625,7 @@ Item {
             verify(row.sub.indexOf("Asleep since") === 0, row.sub)
             const all = harness.shownText(row).join("\n")
             verify(all.indexOf("asleep (D3cold)") >= 0, all)
-            verify(all.indexOf("None on the RTX") >= 0, all)
+            verify(all.indexOf("None on the NVIDIA GPU") >= 0, all)
             verify(all.indexOf("Today the GPU was awake") >= 0, all)
         }
         function test_gpu_log_off_hint() {
@@ -1738,6 +1818,144 @@ Item {
             tryVerify(function() { return !cover.visible }, 5000, "it never stays")
             view.coverWaitMs = 2000
         }
+        // Opening on a plain status (an action or the start refreshed it while
+        // the popup was closed) with a GPU body open: what only --deep reads
+        // (the "Kept on the Intel GPU" rows, who has the card open, Dynamic
+        // Boost) is the last --deep status's until this opening's comes, so
+        // nothing below moves when it does.
+        function test_open_on_a_plain_status_keeps_an_open_gpu_body_still() {
+            const f = harness.fixture("normal-gpu-awake")
+            const a = harness.asleep(f)
+            a.status.dgpu.egl_overrides = ["org.mozilla.firefox", "org.telegram.desktop"]
+            a.status.dgpu.holders = [harness.xwayland]
+            harness.show("normal-gpu-awake", { openSections: ["gpu", "battery"], status: a.status,
+                                               watts: a.watts, gpuLog: a.gpuLog })
+            harness.scrollTo(0)
+            const row = harness.section("gpu"), cover = harness.el("sectionsCover")
+            const bat = harness.section("battery").headerItem
+            const y0 = harness.yIn(bat)
+            view.expanded = false
+            view.deepAt = Date.now() - 3600000
+            view.status = harness.plain(a.status)
+            view.expanded = true
+            harness.settle()
+            verify(view.gpuLayoutKnown, "the sampler says asleep, as the last --deep status did")
+            tryVerify(function() { return !cover.visible })
+            compare(harness.els(row, "eglOverride").length, 2, "the last known overrides")
+            compare(harness.els(row, "holder").length, 1, "the last known holders")
+            verify(harness.el("boostFact", row).visible, "the last known Dynamic Boost")
+            compare(harness.yIn(bat), y0)
+            view.deepAt = Date.now()
+            view.status = a.status
+            harness.settle()
+            compare(harness.yIn(bat), y0, "the --deep status moves nothing")
+            // Awake and held: the holder body keeps its fix block, list and rows too.
+            f.status.dgpu.egl_overrides = ["org.telegram.desktop"]
+            harness.show("normal-gpu-awake", { openSections: ["gpuHolder", "battery"], status: f.status })
+            harness.scrollTo(0)
+            const hrow = harness.section("gpuHolder")
+            const y1 = harness.yIn(bat)
+            view.expanded = false
+            view.deepAt = Date.now() - 3600000
+            view.status = harness.plain(f.status)
+            view.expanded = true
+            harness.settle()
+            verify(view.gpuLayoutKnown)
+            tryVerify(function() { return !cover.visible })
+            verify(harness.el("flatpakFix", hrow).visible)
+            compare(harness.els(hrow, "eglOverride").length, 1)
+            compare(harness.yIn(bat), y1)
+            view.deepAt = Date.now()
+            view.status = f.status
+            harness.settle()
+            compare(harness.yIn(bat), y1, "the --deep status moves nothing")
+        }
+        // Nothing read with --deep yet (the first opening), or only while the
+        // card was in the other state: an open GPU body waits under the cover
+        // for this opening's --deep status, and nothing moves in sight.
+        function test_open_gpu_body_without_a_fitting_deep_status_waits() {
+            const f = harness.fixture("normal-gpu-awake")
+            const a = harness.asleep(f)
+            a.status.dgpu.egl_overrides = ["org.mozilla.firefox"]
+            harness.show("normal-gpu-awake", { openSections: ["gpu", "battery"], status: harness.plain(a.status),
+                                               watts: a.watts, gpuLog: a.gpuLog, deepAt: Date.now() - 3600000 })
+            harness.scrollTo(0)
+            reopen()
+            const cover = harness.el("sectionsCover"), bat = harness.section("battery").headerItem
+            verify(!view.gpuLayoutKnown && cover.visible, "nothing known: the sections wait")
+            view.deepAt = Date.now()
+            view.status = a.status
+            harness.settle()
+            tryVerify(function() { return !cover.visible })
+            compare(harness.els(harness.section("gpu"), "eglOverride").length, 1)
+            const y = harness.yIn(bat)
+            // The last --deep status was read awake; the card sleeps now.
+            harness.show("normal-gpu-awake", { openSections: ["gpu", "battery"] })
+            view.expanded = false
+            view.deepAt = Date.now() - 3600000
+            view.status = harness.plain(a.status)
+            view.watts = a.watts
+            view.gpuLog = a.gpuLog
+            view.expanded = true
+            harness.settle()
+            verify(!view.gpuLayoutKnown && cover.visible, "read in the other state: it waits")
+            view.deepAt = Date.now()
+            view.status = a.status
+            harness.settle()
+            tryVerify(function() { return !cover.visible })
+            compare(harness.yIn(bat), y)
+            // With the GPU body closed nothing waits for it.
+            harness.show("normal-gpu-awake", { openSections: ["battery"], status: harness.plain(a.status),
+                                               watts: a.watts, gpuLog: a.gpuLog, deepAt: Date.now() - 3600000 })
+            reopen()
+            verify(view.gpuLayoutKnown)
+        }
+        // Asleep, the processes that have it open without keeping it awake
+        // are listed, dimmed, as the old popup did.
+        function test_asleep_body_lists_who_has_it_open() {
+            const f = harness.fixture("normal-gpu-awake")
+            const a = harness.asleep(f)
+            const x = JSON.parse(JSON.stringify(harness.xwayland))
+            x.name = "<b>Xwayland</b>"
+            // A holder still marked awake (read as the card went down) is dimmed too.
+            const late = { pid: 3120, name: "firefox", count: 1, awake: true, follower: false,
+                           note: "its toolkit loaded NVIDIA’s EGL library" }
+            a.status.dgpu.holders = [late, x]
+            harness.show("normal-gpu-awake", { openSections: ["gpu"], status: a.status, watts: a.watts,
+                                               gpuLog: a.gpuLog })
+            const row = harness.section("gpu")
+            compare(harness.el("holdersTitle", row).text, "Open on it, not keeping it awake")
+            const items = harness.els(row, "holder")
+            compare(items.length, 2)
+            compare(harness.el("holderName", items[1]).text, "<b>Xwayland</b>")
+            compare(harness.el("holderPid", items[1]).text, "pid 2210")
+            compare(harness.el("holderNote", items[1]).text, "the desktop: holds the card but lets it sleep")
+            compare(harness.el("holderNote", items[0]).text, "its toolkit loaded NVIDIA’s EGL library")
+            for (const i of items) compare(i.opacity, 0.55)
+            for (const t of harness.texts(row, []))
+                compare(t.textFormat, Text.PlainText, t.text)
+            // Awake: the title is "Holders" again.
+            const g = harness.fixture("normal-gpu-awake")
+            g.status.dgpu.holders = [g.status.dgpu.holders[1]]
+            harness.show("normal-gpu-awake", { openSections: ["gpu"], status: g.status })
+            compare(harness.el("holdersTitle", harness.section("gpu")).text, "Holders")
+        }
+        // Dynamic Boost outside Max, also while the card sleeps.
+        function test_dynamic_boost_also_while_asleep() {
+            const f = harness.fixture("normal-gpu-awake")
+            const a = harness.asleep(f)
+            a.status.dgpu.powerd = true
+            harness.show("normal-gpu-awake", { openSections: ["gpu"], status: a.status, watts: a.watts,
+                                               gpuLog: a.gpuLog })
+            const fact = harness.el("boostFact", harness.section("gpu"))
+            verify(fact.visible, "shown asleep")
+            compare(fact.text, "on (nvidia-powerd)")
+            const st = JSON.parse(JSON.stringify(a.status))
+            st.mode = "max"
+            view.status = st
+            harness.settle()
+            verify(!fact.visible, "in Max the switch's hint says it")
+        }
         function test_holders_list_with_notes_pids_and_dimmed_display_only() {
             const f = harness.fixture("normal-gpu-awake")
             f.status.dgpu.holders[0].name = "<b>fire</b>fox"
@@ -1839,6 +2057,18 @@ Item {
                 verify(all.length > 20, name)
                 for (const t of all)
                     compare(t.textFormat, Text.PlainText, name + ": plain text: " + t.text)
+            }
+        }
+        // The copy names no card model: only the status's own GPU name may.
+        function test_the_copy_names_no_card_model() {
+            for (const name of harness.fixtureNames) {
+                const f = harness.show(name, { openSections: Modes.SECTION_IDS.slice() })
+                wait(0)
+                const card = (f.status.dgpu && f.status.dgpu.gpu && f.status.dgpu.gpu.name) || ""
+                for (const t of harness.texts(view, [])) {
+                    const rest = card ? t.text.split(card).join("") : t.text
+                    verify(!/RTX|GeForce/.test(rest), name + ": " + t.text)
+                }
             }
         }
     }

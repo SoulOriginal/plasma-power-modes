@@ -259,10 +259,14 @@ PlasmoidItem {
         if (c) runSequence([c])
     }
 
-    // What kept the dGPU awake, from the helper's log; read only while the
-    // popup is open, once a minute and when the GPU changes state.
+    // What kept the dGPU awake, from the helper's log, and the Battery care
+    // history: read only while the popup is open, once a minute and when the
+    // GPU changes state. With the log on, one helper call brings both
+    // (charge-history --gpu-log); a helper too old for that (a usage error,
+    // exit 2) gets the two calls it knows for the rest of the session.
     property var gpuLog: null
     readonly property string dgpuState: status.dgpu ? status.dgpu.runtime_status : ""
+    property bool logsJoined: true
 
     function refreshGpuLog() {
         runCmd(Modes.GPU_LOG_COMMAND(helper), function(code, out, err) {
@@ -271,14 +275,35 @@ PlasmoidItem {
         })
     }
 
-    onDgpuStateChanged: if (expanded) refreshGpuLog()
+    function refreshLogs() {
+        if (!chargeLogOn || !logsJoined) {
+            refreshChargeHistory()
+            refreshGpuLog()
+            return
+        }
+        runCmd(Modes.chargeHistoryCommand(helper, chargeHours, true), function(code, out, err) {
+            if (code === 2) {
+                logsJoined = false
+                refreshLogs()
+                return
+            }
+            if (code !== 0) return
+            let h = null
+            try { h = JSON.parse(out) } catch (e) { return }
+            if (h.gpu_log) gpuLog = h.gpu_log
+            delete h.gpu_log
+            chargeHistory = h
+        })
+    }
+
+    onDgpuStateChanged: if (expanded) refreshLogs()
 
     Timer {
         interval: 60000
         running: root.expanded
         repeat: true
         triggeredOnStart: true
-        onTriggered: root.refreshGpuLog()
+        onTriggered: root.refreshLogs()
     }
     // With Battery care off the log records nothing new, but the week it
     // kept still draws.
@@ -295,16 +320,9 @@ PlasmoidItem {
         })
     }
 
-    onChargeHoursChanged: refreshChargeHistory()
-    onChargeLogOnChanged: refreshChargeHistory()
-
-    Timer {
-        interval: 60000
-        running: root.expanded && root.chargeLogOn
-        repeat: true
-        triggeredOnStart: true
-        onTriggered: root.refreshChargeHistory()
-    }
+    // Closed, only the history is read, as before.
+    onChargeHoursChanged: expanded ? refreshLogs() : refreshChargeHistory()
+    onChargeLogOnChanged: expanded ? refreshLogs() : refreshChargeHistory()
 
     function setFollowProfile(on) {
         Plasmoid.configuration.followProfile = on

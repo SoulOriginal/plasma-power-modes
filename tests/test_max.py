@@ -9,6 +9,7 @@ systemd-run and D-Bus the same way.
 """
 
 import argparse
+import atexit
 import contextlib
 import ctypes
 import fcntl
@@ -982,11 +983,15 @@ def capture(fn, a):
 
 
 TMP = None
+# Every temp tree this run makes; all of them go when it ends.
+TEMP_DIRS = []
+atexit.register(lambda: [shutil.rmtree(d, ignore_errors=True) for d in TEMP_DIRS])
 
 
 def temp_run():
     global TMP
     TMP = pathlib.Path(tempfile.mkdtemp(prefix="ecomode-max-test-"))
+    TEMP_DIRS.append(TMP)
     run = TMP / "run"
     run.mkdir(parents=True)
     eco.STATE_DIR = str(run)
@@ -2661,12 +2666,13 @@ reset()
 # A fresh interpreter, so that nothing this test file imported counts: one
 # sampler run must not load PyGObject at all.
 SAMPLER_ALONE = r"""
-import argparse, importlib.machinery, importlib.util, json, os, pathlib, sys, tempfile
+import argparse, atexit, importlib.machinery, importlib.util, json, os, pathlib, shutil, sys, tempfile
 spec = importlib.util.spec_from_loader(
     "ecomode_max", importlib.machinery.SourceFileLoader("ecomode_max", sys.argv[1]))
 mx = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mx)
 tmp = pathlib.Path(tempfile.mkdtemp(prefix="ecomode-sampler-"))
+atexit.register(shutil.rmtree, tmp, True)
 (tmp / "rapl").mkdir()
 (tmp / "rapl" / "energy_uj").write_text("1000000")
 mx.eco.RAPL = str(tmp / "rapl")
@@ -3375,6 +3381,12 @@ check("the sampler's end writes the wake log's stop line, with its interval",
       code == 0 and len(StopSpy.made) == 1 and StopSpy.made[0].stopped == 1
       and StopSpy.made[0].kw.get("interval") == 3, (code, [vars(x) for x in StopSpy.made]))
 reset()
+
+# install.sh restarts a running sampler: by the unit name used here.
+INSTALL = (HERE.parent / "install.sh").read_text()
+check("install.sh restarts the sampler's unit by its name",
+      f"WATTS_UNIT={mx.WATTS_UNIT}\n" in INSTALL
+      and 'sudo systemctl restart "$WATTS_UNIT"' in INSTALL)
 
 # ---------------------------------------------------------------------------
 print(f"\n\033[1m{PASS} passed, {FAIL} failed\033[0m")

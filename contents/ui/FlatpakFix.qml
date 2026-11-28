@@ -37,8 +37,8 @@ ColumnLayout {
     PC3.Label {
         objectName: "fixText"
         Layout.fillWidth: true
-        text: fix.appName + " runs as a Flatpak (" + fix.appId + ") and has no work on the RTX. "
-              + "One Flatpak setting makes it load Mesa only, so the RTX can sleep. "
+        text: fix.appName + " runs as a Flatpak (" + fix.appId + ") and has no work on the NVIDIA GPU. "
+              + "One Flatpak setting makes it load Mesa only, so the NVIDIA GPU can sleep. "
               + "It takes effect the next time " + fix.appName + " starts; undo it here."
         textFormat: Text.PlainText
         wrapMode: Text.Wrap

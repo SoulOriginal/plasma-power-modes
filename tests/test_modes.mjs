@@ -101,14 +101,24 @@ t("middle click: pinned to max", () => assert.equal(m.middleClickTarget("normal"
 t("middle click: eco -> normal even when pinned to max",
   () => assert.equal(m.middleClickTarget("eco", "max", "eco"), "normal"))
 
+// The panel tooltip: the fan mode, never a fan speed (only the --deep
+// status, the popup open, reads one; any other would be stale).
 t("max line: active", () => assert.equal(
     m.maxLine({ max: { state: "active", last_tick: 100, last_tick_ok: true },
                 fans: { rpm: [5200, 5600] }, pkg_temp_c: 96 }, 112),
-    "holding performance · keep-alive 12 s ago · fans 5200/5600 RPM · 96 °C"))
+    "holding performance · keep-alive 12 s ago · 96 °C"))
 t("max line: active with the fans at full speed", () => assert.equal(
-    m.maxLine({ max: { state: "active", last_tick: 100, last_tick_ok: true, fans_state: "max" },
+    m.maxLine({ max: { state: "active", last_tick: 100, last_tick_ok: true, fans: "max", fans_state: "max" },
                 fans: { rpm: [5200, 5600] }, pkg_temp_c: 96 }, 112),
-    "holding performance · fans max · keep-alive 12 s ago · fans 5200/5600 RPM · 96 °C"))
+    "holding performance · fans max · keep-alive 12 s ago · 96 °C"))
+t("max line: the fan mode without a speed", () => {
+    const L = (fans, fans_state) => m.maxLine({ max: { state: "active", fans, fans_state },
+                                                fans: { rpm: [3100, 3300] } }, 0)
+    assert.equal(L("auto", "auto"), "holding performance · fans auto")
+    assert.equal(L("boost", "auto"), "holding performance · fans boost")
+    assert.equal(L("early", "max"), "holding performance · fans early, full speed")
+    assert.equal(L(undefined, "max"), "holding performance · fans max")
+    assert.equal(L("max; reboot", "auto"), "holding performance") })
 t("max line: paused", () => assert.equal(
     m.maxLine({ max: { state: "paused" } }, 0), "paused: on battery, resumes on AC"))
 t("max line: paused on battery", () => assert.equal(
@@ -206,7 +216,7 @@ t("status from the file: max and mode are replaced, the rest kept", () => {
 })
 t("status from the file: fan speeds and temperature it does not carry are dropped", () => {
     const r = m.statusWithMax(fullStatus, m.maxFromFile(JSON.stringify(keeperState), 1010))
-    assert.deepEqual(r.fans, { available: true, rpm: [], pwm_enable: null })
+    assert.deepEqual(r.fans, { available: true, live: false, rpm: [], pwm_enable: null })
     assert.equal(r.pkg_temp_c, null)
     assert.equal(m.maxLine(r, 1010), "holding performance · fans max · keep-alive 10 s ago")
 })
@@ -410,6 +420,9 @@ t("wifi hints", () => assert.deepEqual(
 t("history command: 24 h, or 7 days, nothing else",
   () => assert.deepEqual([m.chargeHistoryCommand("/h", 168), m.chargeHistoryCommand("/h", "1; rm")],
                          ["/h --json charge-history --hours 168", "/h --json charge-history --hours 24"]))
+t("history command with the GPU wake log: one call for both", () => {
+    assert.equal(m.chargeHistoryCommand("/h", 24, true), "/h --json charge-history --hours 24 --gpu-log")
+    assert.equal(m.chargeHistoryCommand("/h", 168, "yes"), "/h --json charge-history --hours 168") })
 
 const H = 3600
 const rows = [
@@ -615,7 +628,8 @@ t("hero battery line without a reading", () => assert.equal(m.heroBatteryLine(fa
 t("chart legend gpu", () => {
     assert.equal(m.chartLegendGpu({ gpu: { state: "active", power_w: 3 } }), "GPU")
     assert.equal(m.chartLegendGpu({ gpu: { state: "suspended" } }), "GPU asleep, no reading")
-    assert.equal(m.chartLegendGpu(null), "GPU asleep, no reading") })
+    // An empty 10-minute window says nothing about the GPU.
+    assert.equal(m.chartLegendGpu(null), "No fresh reading") })
 
 const KNOB = (id, extra) => Object.assign({ id, in_level: true, managed: false, eco_target: "1", at_eco: true }, extra)
 t("eco pl1 table", () => assert.deepEqual(structuredClone(ctx.ECO_PL1), { gentle: 35, deep: 25, deepest: 20 }))
@@ -681,10 +695,24 @@ t("throttle point", () => {
 t("limits value", () => {
     assert.equal(m.limitsValue({ cpu: { eff_pl1_w: 25, pl1_w: 55 }, cpu_eco: "rapl" }), "PL1 25 W")
     assert.equal(m.limitsValue({ cpu: { pl1_w: 55 }, cpu_eco: "rapl" }), "PL1 55 W")
-    assert.equal(m.limitsValue({ cpu: {}, cpu_eco: "freq",
-        knobs: [{ id: "max_pct", current_human: "40%" }] }), "Ceiling 40 %")
     assert.equal(m.limitsValue({ cpu: {}, cpu_eco: "freq", knobs: [] }), "")
     assert.equal(m.limitsValue({}), "") })
+// A Ryzen as the helper reports it (amd-pstate): the ceiling is cpufreq's
+// scaling_max_freq, the max_freq knob, in kHz.
+const AMD = JSON.parse(readFileSync(new URL("qml/fixtures/amd-freq.json", import.meta.url), "utf8")).status
+t("limits on AMD: the max_freq ceiling", () => {
+    assert.equal(m.limitsValue(AMD), "Ceiling 2154 MHz")
+    assert.deepEqual(m.limitRows(AMD), [{ label: "Clock ceiling", now: "2154 MHz", without: "5386 MHz" }]) })
+t("limits on AMD: an older helper without saved_human, and outside Eco", () => {
+    const k = { id: "max_freq", current_human: "2154 MHz", saved: { a: "5386028", b: "5386028" } }
+    assert.deepEqual(m.limitRows({ mode: "eco", cpu_eco: "freq", knobs: [k] }),
+        [{ label: "Clock ceiling", now: "2154 MHz", without: "5386 MHz" }])
+    assert.deepEqual(m.limitRows({ mode: "normal", cpu_eco: "freq", knobs: [{ id: "max_freq", current_human: "5386 MHz" }] }),
+        [{ label: "Clock ceiling", now: "5386 MHz", without: "5386 MHz" }]) })
+t("limits on AMD: CPUs with different ceilings give no value", () => {
+    const st = { mode: "normal", cpu_eco: "freq", knobs: [{ id: "max_freq", current_human: "mixed" }] }
+    assert.equal(m.limitsValue(st), "")
+    assert.equal(m.limitsValue({ ...st, knobs: [{ id: "max_freq", current_human: "n/a" }] }), "") })
 t("limit rows", () => {
     const st = { mode: "eco", cpu_eco: "rapl", knobs: [
         { id: "rapl_pl1", current_human: "25 W", saved: { a: "55000000" } },
@@ -696,9 +724,6 @@ t("limit rows", () => {
         { label: "Bursts", now: "35 W", without: "130 W" },
         { label: "Clock ceiling", now: "40 %", without: "100 %" }])
     assert.deepEqual(m.limitRows({ ...st, mode: "normal" }).map(r => r.without), ["25 W", "35 W", "40 %"])
-    assert.deepEqual(m.limitRows({ mode: "eco", cpu_eco: "freq", knobs: [
-        { id: "max_pct", current_human: "40%", saved: { a: "5300000" } }] }),
-        [{ label: "Clock ceiling", now: "40 %", without: "100 %" }])
     assert.deepEqual(m.limitRows({}), []) })
 t("ec line", () => {
     const max = { board: "8BAB", mode: "max", max: { state: "active", last_tick: 1000 } }
@@ -721,9 +746,19 @@ t("heat sub adds the fan driver note", () => {
     const st = { pkg_temp_c: 66, cpu: { tjmax_c: 100 }, fans: { rpm: [3100], zeroes_fans: true } }
     assert.equal(m.heatSub(st), "Fans 3100 rpm. 34 \u00b0C below throttling. Fans may stop after profile changes.")
     assert.equal(m.heatSub({ fans: { zeroes_fans: true } }), "Fans may stop after profile changes.") })
+t("heat sub says the fan watch is off until reboot", () => {
+    const st = { pkg_temp_c: 66, cpu: { tjmax_c: 100 }, fans: { rpm: [0, 0] },
+                 fan_stall: { state: "unreadable", temp_c: 88, at: 0 } }
+    assert.equal(m.heatSub(st), "Fans stopped. 34 \u00b0C below throttling. Fan watch off until reboot.")
+    assert.equal(m.heatSub({ fan_stall: { state: "unreadable" } }), "Fan watch off until reboot.")
+    for (const state of ["checking", "stalled", "released"])
+        assert.equal(m.heatSub({ fan_stall: { state, temp_c: 90, at: 0 } }), "", state)
+    assert.equal(m.heatSubLines({}), 1)
+    assert.equal(m.heatSubLines({ fan_stall: { state: "unreadable" } }), 2)
+    assert.equal(m.heatSubLines({ fans: { zeroes_fans: true } }), 2) })
 t("alert for", () => {
     const st = { fan_stall: { state: "stalled", temp_c: 78, at: 1795750941 } }
-    const a = m.alertFor({ actionError: "Authentication was cancelled", pendingMode: "max", mode: "eco", st, nowSec: 0 })
+    const a = m.alertFor({ actionError: "Authentication was cancelled", pendingMode: "max", mode: "eco", st: {}, nowSec: 0 })
     assert.deepEqual(a, { kind: "error", retry: true,
         text: "Max didn't start: authentication was cancelled. Nothing changed. Eco is still on." })
     const b = m.alertFor({ actionError: "boom.", pendingMode: "", mode: "normal", st: {}, nowSec: 0 })
@@ -733,7 +768,7 @@ t("alert for", () => {
         "Eco didn't turn on: busy. Nothing changed. Normal is still on.")
     assert.equal(m.alertFor({ actionError: "Busy", pendingMode: "normal", mode: "max", st: {}, nowSec: 0 }).text,
         "Normal didn't apply: busy. Nothing changed. Max is still on.")
-    assert.deepEqual(m.alertFor({ statusError: "timeout", mode: "eco", st, nowSec: 0 }),
+    assert.deepEqual(m.alertFor({ statusError: "timeout", mode: "eco", st: {}, nowSec: 0 }),
         { kind: "error", text: "Status could not be read: timeout", retry: false })
     const c = m.alertFor({ mode: "eco", st, nowSec: 0 })
     assert.equal(c.kind, "stall"); assert.equal(c.retry, false)
@@ -815,6 +850,31 @@ t("a gap is not battery time and not drain", () => {
     const d = m.drainPerMode(rows, hat(10, 16))
     assert.equal(d.eco.hours, 2)
     assert.equal(d.eco.pctPerHour, -6) })
+t("before a service start a span ends an hour after its row at most", () => {
+    // Shut down at 22:30 held at 80 %, booted at 00:00: the 1.5 h off are not held time.
+    const rows = [HR(hat(10, 21, 30), 80, true, "Not charging", null, "eco"),
+                  HR(hat(10, 22, 30), 80, true, "Not charging", null, "eco"),
+                  HR(hat(11, 0), 79, true, "Not charging", "start", "eco"),
+                  HR(hat(11, 1), 79, true, "Not charging", null, "eco")]
+    const sp = m.batterySpans(rows, hat(11, 1))
+    const cut = sp.find(s => s.a === hat(10, 22, 30))
+    assert.equal(cut.b, hat(10, 23, 30))
+    assert.equal(cut.capB, null, "no reading at its end: drawn flat")
+    assert.deepEqual(m.spanLine(sp, hat(10, 22, 30), hat(11, 1)).map(l => [l.a, l.b, l.capA, l.capB]),
+        [[hat(10, 22, 30), hat(10, 23, 30), 80, 80], [hat(11, 0), hat(11, 1), 79, 79]])
+    assert.equal(m.batterySummary(rows, hat(11, 1), 24, 80).held.secs, 3 * 3600)
+    // A start within the hour ends the span at the start, as any row does.
+    const quick = [HR(hat(10, 22, 30), 80, true, "Not charging", null, "eco"),
+                   HR(hat(10, 22, 50), 80, true, "Not charging", "start", "eco")]
+    const q = m.batterySpans(quick, hat(10, 23))
+    assert.equal(q[0].b, hat(10, 22, 50))
+    assert.equal(q[0].capB, 80)
+    // Three hours off: still the hour, where the gap rule alone drew nothing.
+    const long = [HR(hat(10, 9), 70, false, "Discharging", null, "eco"),
+                  HR(hat(10, 12), 60, false, "Discharging", "start", "eco")]
+    const l = m.batterySpans(long, hat(10, 12))
+    assert.equal(l.length, 1)
+    assert.equal(l[0].b - l[0].a, 3600) })
 t("damaged row and backwards clock are skipped", () => {
     const rows = [HR(hat(10, 9), 80, false, "Discharging", null, "eco"), null,
                   HR(hat(10, 10), 74, false, "Discharging", null, "eco"),
@@ -991,6 +1051,30 @@ t("holderSub: another holder joining does not reset the minutes", () => {
     assert.equal(m.holderSub({ name: "firefox", has_context: true }, log, G_NOW), "For 30 min. Rendering on the GPU.")
     assert.equal(m.holderSub({ name: "blender", has_context: true }, log, G_NOW), "For 25 min. Rendering on the GPU.")
     assert.equal(m.holderSub({ name: "steam", has_context: true }, log, G_NOW), "For 30 min. Rendering on the GPU.") })
+t("withDeepGpu: a plain status takes the last --deep facts, keeps its own state", () => {
+    const deep = { deep: true, runtime_status: "suspended", holders: [{ pid: 1, name: "Xwayland", awake: false }],
+                   holders_complete: false, egl_overrides: ["org.a.b"], powerd: false, gpu: null, power_w: null,
+                   displays: ["eDP-1"], suspended_ms: 1 }
+    const plain = { mode: "eco", dgpu: { deep: false, runtime_status: "suspended", holders: [], gpu: null,
+                                         power_w: null, powerd: null, displays: [], suspended_ms: 9 } }
+    const out = m.withDeepGpu(plain, deep)
+    assert.deepEqual(out.dgpu.holders, deep.holders)
+    assert.deepEqual(out.dgpu.egl_overrides, ["org.a.b"])
+    assert.equal(out.dgpu.powerd, false)
+    assert.equal(out.dgpu.holders_complete, false)
+    assert.equal(out.dgpu.deep, false, "still a plain status")
+    assert.deepEqual(out.dgpu.displays, [], "sysfs facts stay the status's own")
+    assert.equal(out.dgpu.suspended_ms, 9)
+    assert.equal(out.mode, "eco")
+    assert.equal(plain.dgpu.powerd, null, "the status itself is left alone") })
+t("withDeepGpu: a --deep status, or nothing kept, is the status itself", () => {
+    const st = { dgpu: { deep: true, holders: [{ name: "a" }] } }
+    assert.deepEqual(m.withDeepGpu(st, { deep: true, holders: [] }), st)
+    const plain = { dgpu: { deep: false, holders: [] } }
+    assert.deepEqual(m.withDeepGpu(plain, null), plain)
+    assert.deepEqual(m.withDeepGpu({}, { deep: true, holders: [] }), {})
+    // A helper from before egl_overrides: the key stays out.
+    assert.equal("egl_overrides" in m.withDeepGpu(plain, { deep: true, holders: [] }).dgpu, false) })
 t("alsoOpen", () => {
     assert.equal(m.alsoOpen([{ name: "Xwayland", awake: false }, { name: "a", awake: true }]),
         "Xwayland (display only, does not keep it awake)")
@@ -1153,6 +1237,18 @@ t("heat sub skips rpm entries that are not numbers", () => {
     assert.equal(m.heatSub({ fans: { rpm: [null, 3100] } }), "Fans 3100 rpm.")
     assert.equal(m.heatSub({ fans: { rpm: [null, "x"] } }), "")
     assert.equal(m.heatSub({ fans: { rpm: [0, null] } }), "Fans stopped.") })
+t("alert: a live fan stall wins over an action or a status error", () => {
+    for (const state of ["checking", "stalled"]) {
+        const st = { fan_stall: { state, temp_c: 90, at: 0 } }
+        assert.equal(m.alertFor({ actionError: "Busy", pendingMode: "max", mode: "eco", st }).kind, "stall")
+        assert.equal(m.alertFor({ statusError: "timeout", mode: "eco", st }).kind, "stall")
+    }
+    // The watch's history does not.
+    for (const state of ["released", "unreadable"]) {
+        const st = { fan_stall: { state, temp_c: 90, at: 0 } }
+        assert.equal(m.alertFor({ actionError: "Busy", pendingMode: "max", mode: "eco", st }).kind, "error")
+        assert.equal(m.alertFor({ statusError: "timeout", mode: "eco", st }).kind, "error")
+    } })
 t("fan watch alert: only while checking or stalled", () => {
     const A = (state) => m.alertFor({ mode: "eco", st: { fan_stall: { state, temp_c: 90, at: 0 } } })
     assert.equal(A("checking").kind, "stall")
