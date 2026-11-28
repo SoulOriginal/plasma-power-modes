@@ -10,9 +10,10 @@ Parts it cannot confirm on another machine switch themselves off, and the
 popup says why.
 
 <p align="center">
-  <img src="assets/panel.png" alt="The widget in the panel: mode dot and watts" width="430"><br>
-  <img src="assets/popup-eco.png" alt="Popup in Eco, Deepest level" width="400">
-  <img src="assets/popup-max.png" alt="Popup in Max while rendering" width="400">
+  <img src="assets/panel.png" alt="The widget in the panel: mode glyph and watts" width="418"><br>
+  <img src="assets/popup-eco.png" alt="Popup in Eco, Deep level" width="290">
+  <img src="assets/popup-max.png" alt="Popup in Max while Blender renders on the GPU" width="290">
+  <img src="assets/popup-battery.png" alt="Battery section: Battery care and the last 24 hours" width="290">
 </p>
 
 ## What it does
@@ -32,11 +33,20 @@ Alongside the modes:
 * The popup can follow the KDE Power Profile slider: Power Save turns on Eco,
   Balanced goes to Normal, Performance starts Max. With two-way sync on, Eco
   and Normal picked in the widget move the slider too.
-* The panel can show CPU watts, plus GPU watts while something uses the GPU
-  (`21·19W`).
-* The popup lists CPU limits and what limits the CPU right now (power limit,
-  temperature, PROCHOT), the GPU's state, load, clocks and draw, the processes
-  that keep it awake, battery health and time left.
+* The panel shows a glyph for the mode (a leaf for Eco, a half circle for
+  Normal, a bolt for Max) and CPU watts (`25 W`), with the GPU's watts while
+  another program keeps the GPU awake (`25 W · 7 W`). With "Show watts" off
+  it shows the mode name instead.
+* The popup keeps its size when sections open; drag its edge to make it
+  shorter. CPU and GPU watts sit at the top with a chart of the last 10
+  minutes, then the three mode tiles. Below them are sections
+  that open in place: what keeps the GPU awake, Limits (what limits the CPU
+  right now: power limit, temperature, PROCHOT), Heat and fans, GPU, Battery
+  with day and week charts and the drain per mode, and Eco changes; last
+  comes a Wi-Fi switch. Settings open inside the popup, and are still in
+  "Configure Power Modes…" too. While the popup has focus, 1, 2 and 3 pick
+  Eco, Normal and Max, and Esc leaves Settings. A failed switch shows its
+  error in a bar at the bottom with "Try again".
 * A switch for the Wi-Fi card's power save, which the kernel turns on by
   itself and which delays the first request after every pause.
 
@@ -289,8 +299,13 @@ of charge, power source or mode, kept 7 days, and
 `/var/lib/ecomode/battery-health`, the capacity the battery's own controller
 estimates, written when the estimate moves and once a day, kept 400 days.
 The popup then shows a chart of the last 24 h or 7 days, the last sleep and
-the average drain asleep on battery, and how much capacity the battery has
-lost since the first record.
+the average drain asleep on battery, the drain per mode, and how much
+capacity the battery has lost since the first record.
+
+Each history line has seven fields: time, charge, on AC (1, 0 or -), charge
+mode, status, event, and the power mode (`e`, `n`, `m` for Eco, Normal, Max,
+or `-`). The drain per mode counts only time logged since the power mode was
+added to the line; older lines have six fields and count for no mode.
 
 The stock kernel does not offer `charge_behaviour` on the HP OMEN 16-wf0,
 although the firmware supports it. [`kernel/hp-wmi-charge`](kernel/hp-wmi-charge)
@@ -385,6 +400,8 @@ pkexec ecomode charge on --stop 80   # 50..95
 pkexec ecomode charge on --log on    # with the Battery care log (journal, chart)
 pkexec ecomode charge off
 ecomode charge-history --hours 168   # what the chart shows: 24 or 168 hours
+ecomode gpu-log --hours 24           # when the GPU woke and who held it (1..48, no root)
+ecomode gpu-fix set APP_ID           # keep a Flatpak app on the Intel GPU (or undo)
 ecomode set-profile balanced         # move the KDE slider (no root)
 pkexec ecomode wifi off              # Wi-Fi power save off until reboot (or on)
 journalctl -t ecomode-charge         # Battery care decisions, with reasons
@@ -408,10 +425,16 @@ Add `--json` for machine-readable output.
 
 ## If the GPU never sleeps
 
-Open the popup and look at the GPU card. "Kept awake by" lists every process
-with an NVIDIA device open; while the card is awake anyway the popup also
-asks the driver, so system processes and KWin (whose files a user cannot
-read) are listed too.
+Open the popup. While something holds the card, the "Kept awake by"
+section takes the place of the GPU section and names it. It lists every
+process with an NVIDIA device open; while the card is awake anyway the popup
+also asks the driver, so system processes and KWin (whose files a user
+cannot read) are listed too. Both sections draw on a log of when the card
+woke during the last day and who held it. The watts sampler writes that log,
+so it grows only while "Show watts" is on; a suspend or a stopped sampler
+ends an awake stretch instead of counting as awake. It lives in
+`/run/ecomode/gpu-wakes` and is gone after a reboot;
+`ecomode --json gpu-log [--hours N]` prints it without root.
 
 The desktop itself holds the driver open all the time: SDDM's Xorg, KWin
 (6.7 opens every GPU it finds) and the Plasma shell. That does not keep the
@@ -430,6 +453,33 @@ every few seconds, `nvidia-smi` above all. Three that are easy to miss:
 * Applications whose toolkit loads NVIDIA's EGL library even though they draw
   on the integrated GPU. For a Flatpak app this keeps it on Mesa:
   `flatpak override --user --env=__EGL_VENDOR_LIBRARY_FILENAMES=/usr/lib/x86_64-linux-gnu/GL/default/share/glvnd/egl_vendor.d/50_mesa.json <app-id>`
+
+The popup offers that override as a button, "Keep on Intel GPU", under a
+Flatpak holder. It appears only when the app holds the card without a
+context on it, has loaded NVIDIA's EGL library, and has Mesa's vendor file
+in its sandbox. It is one per-user override, needs no root, and takes effect
+when the app is restarted. From then on the GPU section (or the "Kept awake
+by" one) lists the app as "Kept on the Intel GPU: <app-id>" with an "Undo"
+button that removes the override, also once the app no longer holds the
+card. The popup finds the overrides where Flatpak keeps them
+(`$FLATPAK_USER_DIR/overrides`, else `$XDG_DATA_HOME/flatpak/overrides`, else
+`~/.local/share/flatpak/overrides`). On the command line,
+`ecomode --json gpu-fix set|undo APP_ID` does the same and refuses to run as
+root or under pkexec.
+
+## Files
+
+| File | What |
+|---|---|
+| `/run/ecomode/state.json` | what Eco changed, to put back |
+| `/run/ecomode/gpu.json` | the GPU clock caps Eco set, to put back |
+| `/run/ecomode/max.json` | Max's state, rewritten by its keeper every 30 s |
+| `/run/ecomode/watts` | the watts sampler's last reading, while "Show watts" is on |
+| `/run/ecomode/gpu-wakes` | the GPU wake log, written by the watts sampler, lost at reboot |
+| `/run/ecomode/fan-stall.json` | what the fan watch found, kept until reboot |
+| `/var/lib/ecomode/charge.json` | the Battery care setting |
+| `/var/lib/ecomode/charge-history` | the charge history, 7 days |
+| `/var/lib/ecomode/battery-health` | the battery's capacity estimate, 400 days |
 
 ## Tests
 
@@ -461,6 +511,14 @@ and a minute of CPU load with the watts sampler on, as
 
 ### Unreleased
 
+* **New popup**: a size that never follows the content (drag it shorter),
+  CPU and GPU watts with a 10-minute chart at the top, mode tiles, sections that open in place, Settings inside the popup,
+  keys 1, 2, 3 and Esc, errors in a bar with "Try again". The panel shows a
+  mode glyph and `25 W · 7 W`.
+* `ecomode gpu-log` and the GPU wake log in `/run/ecomode/gpu-wakes`
+  (written by the watts sampler), `ecomode gpu-fix` and the popup's "Keep on
+  Intel GPU" button for Flatpak apps, and a seventh field in the charge
+  history with the power mode, for the drain per mode.
 * **Fan watch outside Max** where `hp-wmi` can stop the fans (Victus-S
   boards on Linux 7.1 and later): `ecomode-fanwatch.service` runs them at
   full speed when they read 0 rpm on a hot CPU, and the popup says so.
